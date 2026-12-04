@@ -210,7 +210,7 @@ def parse_args(argv=None):
         "--style", default=None, help="default dialect/accent style key (e.g. zh, yue, en-gb)"
     )
     parser.add_argument(
-        "--tone", default=None, help="default tone key: warm / calm / lively / serious"
+        "--tone", default=None, help="default tone key: warm / calm / lively / serious / crisp"
     )
     parser.add_argument(
         "--queue-wait",

@@ -56,7 +56,7 @@ AgentEar ── ASR 文本 / 模型请求 ──► Agent24 SDK ── OpenAI �
 
 ### Agent24 → AgentEar
 
-宿主通过 AgentEar 注册的反向命令入口发送版本化命令。第一阶段只需要：`speak`（`text`、`lang`、可选 `voice`/`style`、`command_id`）和 `stop_playback`（`command_id`、可选 `session_id`）。重复的 `command_id` 必须幂等；停止无活动播放也应成功返回。AgentEar 通过 `speech`/`error` 事件回报 `started`、`completed`、`stopped` 或 `failed`。具体 URL/socket、HTTP 状态与认证由 A3 生命周期设计冻结，AgentEar 不监听任意外部网卡。
+宿主通过 AgentEar 注册的反向命令入口发送版本化命令。第一阶段只需要：`speak`（`text`、`lang`、可选 `voice`/`style`/`tone`/`rate`、`command_id`）和 `stop_playback`（`command_id`、可选 `session_id`）。`tone` 取值与语气菜单一致（warm / calm / lively / serious / crisp），只覆盖这一次合成；`rate` 是播放速度倍数，闭区间 1.0 到 1.3，缺省 1.0。重复的 `command_id` 必须幂等；停止无活动播放也应成功返回。AgentEar 通过 `speech`/`error` 事件回报 `started`、`completed`、`stopped` 或 `failed`。具体 URL/socket、HTTP 状态与认证由 A3 生命周期设计冻结，AgentEar 不监听任意外部网卡。
 
 ## 4. 错误、隐私和退出语义
 

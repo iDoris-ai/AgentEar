@@ -1,0 +1,10 @@
+{
+  "schema": "agentear.command/1",
+  "command_id": "cmd_rate_max",
+  "type": "speak",
+  "payload": {
+    "text": "简报来了。",
+    "lang": "th-TH",
+    "rate": 1.3
+  }
+}

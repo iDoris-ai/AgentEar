@@ -645,7 +645,22 @@ fn command_parser_edge_cases_match_schema() {
         json!({"schema": "agentear.command/1", "command_id": "c", "type": "stop_playback", "payload": {"x": 1}}),
         json!({"schema": "agentear.command/1", "command_id": "c", "type": "stop_playback", "payload": {"session_id": "s"}}),
         json!({"schema": "agentear.command/2", "command_id": "c", "type": "stop_playback", "payload": {}}),
+        base(json!({"text": "你好", "lang": "zh-CN", "tone": "crisp", "rate": 1.2})),
+        base(json!({"text": "你好", "lang": "zh-CN", "rate": 1.0})),
+        base(json!({"text": "你好", "lang": "zh-CN", "rate": 1.3})),
+        base(json!({"text": "你好", "lang": "zh-CN", "tone": "bright"})),
+        base(json!({"text": "你好", "lang": "zh-CN", "rate": 1.31})),
+        base(json!({"text": "你好", "lang": "zh-CN", "rate": 0.9})),
+        base(json!({"text": "你好", "lang": "zh-CN", "rate": "1.2"})),
     ];
+    for tone in crate::talk::TONE_OPTIONS {
+        let v = base(json!({"text": "你好", "lang": "zh-CN", "tone": tone.0}));
+        assert!(
+            parse_command(&v).is_ok() && schemas.validate(&v, idx).is_ok(),
+            "tone {} 必须同时被解析器和 schema 接受",
+            tone.0
+        );
+    }
     for v in cases {
         assert_eq!(
             parse_command(&v).is_ok(),
@@ -662,7 +677,63 @@ fn speak(id: &str) -> HostCommand {
         lang: "zh-CN".into(),
         voice: None,
         style: None,
+        tone: None,
+        rate: None,
     })
+}
+
+#[test]
+fn speak_tone_and_rate_parse_within_bounds() {
+    let cmd = |payload: Value| {
+        parse_command(&json!({
+            "schema": "agentear.command/1",
+            "command_id": "c",
+            "type": "speak",
+            "payload": payload,
+        }))
+    };
+    let speak_of = |payload: Value| match cmd(payload).unwrap() {
+        HostCommand::Speak(s) => s,
+        other => panic!("不是 speak：{other:?}"),
+    };
+
+    let s = speak_of(json!({"text": "你好", "lang": "zh-CN", "tone": "crisp"}));
+    assert_eq!(s.tone.as_deref(), Some("crisp"));
+    assert!(s.rate.is_none());
+
+    let s = speak_of(json!({"text": "你好", "lang": "zh-CN", "rate": 1.15}));
+    assert!(s.tone.is_none());
+    assert!((s.rate.unwrap() - 1.15).abs() < 1e-5);
+
+    let s = speak_of(json!({"text": "你好", "lang": "en-US", "tone": "warm", "rate": 1.2}));
+    assert_eq!(s.tone.as_deref(), Some("warm"));
+    assert!((s.rate.unwrap() - 1.2).abs() < 1e-5);
+
+    let s = speak_of(json!({"text": "你好", "lang": "zh-CN", "rate": 1.0}));
+    assert!((s.rate.unwrap() - 1.0).abs() < 1e-6);
+    let s = speak_of(json!({"text": "你好", "lang": "zh-CN", "rate": 1.3}));
+    assert!((s.rate.unwrap() - 1.3).abs() < 1e-5);
+
+    let bad = |payload: Value| cmd(payload).unwrap_err();
+    let e = bad(json!({"text": "你好", "lang": "zh-CN", "tone": "bright"}));
+    assert!(e.contains("speak.tone") && e.contains("bright"), "{e}");
+    let e = bad(json!({"text": "你好", "lang": "zh-CN", "rate": 1.31}));
+    assert!(e.contains("1.0..=1.3"), "{e}");
+    let e = bad(json!({"text": "你好", "lang": "zh-CN", "rate": 0.9}));
+    assert!(e.contains("1.0..=1.3"), "{e}");
+    // 契约是 number，整数 1 也合法；刚过上限、负数、显式 null 都拒（与 schema 一致）
+    let s = speak_of(json!({"text": "你好", "lang": "zh-CN", "rate": 1}));
+    assert!((s.rate.unwrap() - 1.0).abs() < 1e-6);
+    for v in [json!(1.3000001), json!(-1.0), json!(0), json!(1e10)] {
+        let e = bad(json!({"text": "你好", "lang": "zh-CN", "rate": v}));
+        assert!(e.contains("1.0..=1.3"), "{v}: {e}");
+    }
+    assert!(bad(json!({"text": "你好", "lang": "zh-CN", "rate": null})).contains("必须是数字"));
+    assert!(bad(json!({"text": "你好", "lang": "zh-CN", "tone": null})).contains("必须是字符串"));
+    let e = bad(json!({"text": "你好", "lang": "zh-CN", "rate": "1.2"}));
+    assert!(e.contains("必须是数字"), "{e}");
+    let e = bad(json!({"text": "你好", "lang": "zh-CN", "tone": 1}));
+    assert!(e.contains("必须是字符串"), "{e}");
 }
 
 fn stop(id: &str) -> HostCommand {
@@ -1676,4 +1747,19 @@ fn internal_and_busy_are_failures_and_nothing_is_spoken() {
         let e = llm.reply("s", "u", TalkLang::Zh).unwrap_err();
         assert_eq!(e.downcast_ref::<HostError>().unwrap().kind, kind);
     }
+}
+
+/// 契约里 speak.tone 的枚举与语气菜单（`talk::TONE_OPTIONS`）是两份表：
+/// 漂移的后果是宿主按契约发了合法的 tone，AgentEar 却拒绝（或反过来）。钉住完全一致。
+#[test]
+fn speak_tone_enum_in_the_contract_matches_the_tone_menu() {
+    let schema = read_json(&contracts().join("schema").join("agentear.command.v1.schema.json"));
+    let enum_keys: Vec<String> = schema["$defs"]["speak"]["properties"]["tone"]["enum"]
+        .as_array()
+        .expect("speak.tone 应当是枚举")
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    let menu: Vec<String> = crate::talk::TONE_OPTIONS.iter().map(|o| o.0.to_string()).collect();
+    assert_eq!(enum_keys, menu, "改语气表就要同时改契约里 speak.tone 的枚举");
 }

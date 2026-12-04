@@ -26,7 +26,9 @@
         "text": { "type": "string", "minLength": 1, "maxLength": 2000 },
         "lang": { "enum": ["zh-CN", "en-US", "th-TH"], "description": "TTS 支持的三种语系（BCP-47）。方言/口音走 style。" },
         "voice": { "type": "string", "minLength": 1, "description": "音色名（AgentEar 音色库里的文件名）；不存在时 AgentEar 回退默认音色。" },
-        "style": { "type": "string", "minLength": 1, "description": "语系/方言键，同 AgentEar 的 tts_style（如 zh / yue / sichuan / en-gb）。" }
+        "style": { "type": "string", "minLength": 1, "description": "语系/方言键，同 AgentEar 的 tts_style（如 zh / yue / sichuan / en-gb）。" },
+        "tone": { "enum": ["warm", "calm", "lively", "serious", "crisp"], "description": "语气键，与 TONE_OPTIONS 一致。缺省用当前配置的 tts_tone，只影响这一次合成。" },
+        "rate": { "type": "number", "minimum": 1.0, "maximum": 1.3, "description": "播放速度倍数。缺省 1.0。只影响这一次播放。" }
       }
     },
     "stop_playback": {
