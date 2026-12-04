@@ -1,0 +1,11 @@
+{
+  "schema": "agentear.command/1",
+  "command_id": "cmd_tone_rate",
+  "type": "speak",
+  "payload": {
+    "text": "简报来了。",
+    "lang": "en-US",
+    "tone": "lively",
+    "rate": 1.2
+  }
+}

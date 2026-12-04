@@ -1,0 +1,10 @@
+{
+  "schema": "agentear.command/1",
+  "command_id": "cmd_rate_slow",
+  "type": "speak",
+  "payload": {
+    "text": "简报来了。",
+    "lang": "zh-CN",
+    "rate": 0.9
+  }
+}

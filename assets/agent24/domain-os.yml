@@ -7,8 +7,9 @@
 #
 # `version` 是**这份 manifest 自身的修订号**，不是 AgentEar 的版本号：只在能力、
 # 命令、隐私声明变化时 +1。跟 app 版本走会让每次升级都触发一次重新配对。
+# version 2 = speak 支持可选 tone / rate（宿主据此判断能否下发这两个字段）。
 name: agentear
-version: "1"
+version: "2"
 route_namespace: /api/v1/agentear
 event_module: agentear
 data_dir: ~/.agent24/os/agentear/

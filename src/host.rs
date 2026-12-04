@@ -1690,7 +1690,7 @@ pub fn tilde_path(path: &str) -> String {
 // ---------------------------------------------------------------- 命令
 
 /// `agentear.command/1` 的两种命令。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum HostCommand {
     Speak(SpeakCmd),
     Stop {
@@ -1699,7 +1699,7 @@ pub enum HostCommand {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SpeakCmd {
     pub command_id: String,
     pub text: String,
@@ -1707,6 +1707,10 @@ pub struct SpeakCmd {
     pub lang: String,
     pub voice: Option<String>,
     pub style: Option<String>,
+    /// 语气键，同 `talk::TONE_OPTIONS`。有值时只盖这一次合成。
+    pub tone: Option<String>,
+    /// 播放速度倍数，闭区间 1.0..=1.3。缺省（None）按 1.0 播放。
+    pub rate: Option<f32>,
 }
 
 impl HostCommand {
@@ -1735,7 +1739,7 @@ pub fn parse_command(v: &Value) -> std::result::Result<HostCommand, String> {
     }
     match v["type"].as_str() {
         Some("speak") => {
-            let allowed = ["text", "lang", "voice", "style"];
+            let allowed = ["text", "lang", "voice", "style", "tone", "rate"];
             if let Some(k) = p.as_object().and_then(|o| o.keys().find(|k| !allowed.contains(&k.as_str()))) {
                 return Err(format!("speak 不认识的字段：{k}"));
             }
@@ -1754,12 +1758,34 @@ pub fn parse_command(v: &Value) -> std::result::Result<HostCommand, String> {
                     _ => Err(format!("speak.{k} 必须是非空字符串")),
                 }
             };
+            let tone = match p.get("tone") {
+                None => None,
+                Some(Value::String(s)) if talk::TONE_OPTIONS.iter().any(|o| o.0 == s) => Some(s.clone()),
+                Some(Value::String(s)) => {
+                    let keys = talk::TONE_OPTIONS.iter().map(|o| o.0).collect::<Vec<_>>().join(" / ");
+                    return Err(format!("speak.tone 只认 {keys}，收到 {s}"));
+                }
+                Some(_) => return Err("speak.tone 必须是字符串".into()),
+            };
+            let rate = match p.get("rate") {
+                None => None,
+                Some(Value::Number(n)) => {
+                    let n = n.as_f64().ok_or("speak.rate 必须是数字")?;
+                    if !(1.0..=1.3).contains(&n) {
+                        return Err(format!("speak.rate 必须在 1.0..=1.3，收到 {n}"));
+                    }
+                    Some(n as f32)
+                }
+                Some(_) => return Err("speak.rate 必须是数字".into()),
+            };
             Ok(HostCommand::Speak(SpeakCmd {
                 command_id,
                 text: text.to_string(),
                 lang: lang.to_string(),
                 voice: opt("voice")?,
                 style: opt("style")?,
+                tone,
+                rate,
             }))
         }
         Some("stop_playback") => {
@@ -1996,7 +2022,8 @@ pub fn center() -> &'static Mutex<CommandCenter> {
 pub type Player = Arc<dyn Fn(&SpeakCmd, &mut dyn FnMut()) -> PlayOutcome + Send + Sync>;
 
 /// 默认播放器：TTS 没在跑就按对话模式那套逻辑拉起来，再合成，
-/// 走 `talk::play_blocking`（可被按键掐断）。
+/// 走 `talk::play_blocking_at`（可被按键掐断）。`tone` 有值时盖过配置里的语气，
+/// 只改这一次合成用的配置副本；`rate` 传给播放，缺省 1.0。
 pub fn default_player() -> Player {
     Arc::new(|s: &SpeakCmd, on_begin: &mut dyn FnMut()| {
         let mut cfg = crate::config::get();
@@ -2006,6 +2033,10 @@ pub fn default_player() -> Player {
         if let Some(st) = &s.style {
             cfg.tts_style = st.clone();
         }
+        if let Some(tone) = &s.tone {
+            cfg.tts_tone = tone.clone();
+        }
+        let rate = s.rate.unwrap_or(1.0);
         let lang = match s.lang.as_str() {
             "en-US" => TalkLang::En,
             "th-TH" => TalkLang::Th,
@@ -2019,7 +2050,8 @@ pub fn default_player() -> Player {
         }
         let engines = talk::Engines::from_config(&cfg);
         let before = talk::interrupts();
-        match talk::speak_then(&engines, &s.text, lang, &|| talk::stop_epoch() != epoch, on_begin) {
+        match talk::speak_then_at(&engines, &s.text, lang, &|| talk::stop_epoch() != epoch, on_begin, rate)
+        {
             Ok(_) if talk::interrupts() != before => PlayOutcome::Interrupted,
             Ok(_) => PlayOutcome::Completed,
             Err(e) => {

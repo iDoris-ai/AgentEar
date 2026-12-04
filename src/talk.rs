@@ -675,6 +675,13 @@ fn temp_dir(prefix: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// 偏离 1.0 才给 afplay 变速参数（阈值只用来吸收浮点误差），1.0 时命令行与常速相同。
+fn push_afplay_rate_args(cmd: &mut Command, rate: f32) {
+    if (rate - 1.0).abs() > 1e-5 {
+        cmd.arg("-r").arg(rate.to_string()).arg("-q").arg("1");
+    }
+}
+
 /// `afplay` 的句柄。**打断靠它**：`stop()` 杀掉子进程，声音立刻停。
 pub struct Player {
     child: Child,
@@ -731,12 +738,31 @@ pub fn stop_playback() -> bool {
 }
 
 impl Player {
-    /// 写临时文件并起 `afplay`，**不阻塞**。
+    /// 写临时文件并起 `afplay`，**不阻塞**。等价于 [`Self::start_at`] 且 rate = 1.0。
     pub fn start(wav_bytes: &[u8]) -> Result<Self> {
+        Self::start_at(wav_bytes, 1.0)
+    }
+
+    /// 同 [`start`]。`rate` 与 1.0 的差大于 0.001 时给 afplay 加 `-r <rate> -q 1`。
+    ///
+    /// `afplay -h`（本机 Audio File Play 2.0）原文：
+    ///
+    /// ```text
+    /// {-r | --rate} RATE
+    ///   play at playback rate
+    /// {-q | --rQuality} QUALITY
+    ///   set the quality used for rate-scaled playback (default is 0 - low quality, 1 - high quality)
+    /// ```
+    ///
+    /// 默认 quality 是 0（低质量）。变速时显式要 1，避免加速把声音打糊。
+    /// 1.0 不加这两个参数，命令行与原来相同。
+    pub fn start_at(wav_bytes: &[u8], rate: f32) -> Result<Self> {
         let dir = temp_dir("agentear-play")?;
         let path = dir.join("reply.wav");
         std::fs::write(&path, wav_bytes).context("写播放用临时文件失败")?;
-        let child = Command::new("/usr/bin/afplay")
+        let mut cmd = Command::new("/usr/bin/afplay");
+        push_afplay_rate_args(&mut cmd, rate);
+        let child = cmd
             .arg(&path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -774,8 +800,20 @@ impl Drop for Player {
 /// **被打断不是错误**：调用方拿到的是一个明显短于音频总长的时长，
 /// 这正是打断延迟可以直接量出来的地方。
 pub fn play_blocking(wav_bytes: &[u8]) -> Result<Duration> {
+    drive_player(Player::start(wav_bytes)?)
+}
+
+/// 同 [`play_blocking`]，按 `rate` 倍速播放。
+///
+/// 句柄仍挂在全局 `PLAYING` 槽上，[`stop_playback`] 照样杀掉子进程；
+/// [`interrupts`] 与 [`stop_epoch`] 不看速率。加速播放与常速走同一段轮询。
+pub fn play_blocking_at(wav_bytes: &[u8], rate: f32) -> Result<Duration> {
+    drive_player(Player::start_at(wav_bytes, rate)?)
+}
+
+/// 把句柄挂上全局槽并轮询到播完或被 [`stop_playback`] 掐掉。
+fn drive_player(player: Player) -> Result<Duration> {
     let started = Instant::now();
-    let player = Player::start(wav_bytes)?;
     {
         let mut slot = PLAYING.lock().unwrap_or_else(|e| e.into_inner());
         // 上一句要是还没收干净（正常不会，播放是串行的）就先让它收掉，
@@ -2551,6 +2589,8 @@ pub const TONE_OPTIONS: &[(&str, &str, &str, &str)] = &[
     ("calm", "平静温和", "Calm", "สงบ"),
     ("lively", "活泼明快", "Lively", "มีชีวิตชีวา"),
     ("serious", "沉稳专业", "Serious", "จริงจัง"),
+    // 简报播报用（iDoris-ai/AgentEar#155）：短句、利落。语速另做，这里只是语气描述。
+    ("crisp", "干练利落", "Crisp", "กระชับฉับไว"),
 ];
 
 /// 按界面语言取选项名。
@@ -2753,6 +2793,18 @@ pub fn speak_then(
     cancelled: &dyn Fn() -> bool,
     on_begin: &mut dyn FnMut(),
 ) -> Result<Duration> {
+    speak_then_at(engines, text, lang, cancelled, on_begin, 1.0)
+}
+
+/// 同 [`speak_then`]，播放用 `rate` 倍速。`rate` = 1.0 时与 [`play_blocking`] 相同。
+pub fn speak_then_at(
+    engines: &Engines,
+    text: &str,
+    lang: TalkLang,
+    cancelled: &dyn Fn() -> bool,
+    on_begin: &mut dyn FnMut(),
+    rate: f32,
+) -> Result<Duration> {
     let started = Instant::now();
     let wav = engines.tts.synthesize(text, lang)?;
     let synth = started.elapsed();
@@ -2769,7 +2821,7 @@ pub fn speak_then(
     );
     crate::timings::mark(crate::timings::Stage::AudioFirst);
     on_begin();
-    let played = play_blocking(&wav);
+    let played = play_blocking_at(&wav, rate);
     crate::timings::mark(crate::timings::Stage::PlayEnd);
     played
 }
@@ -3409,6 +3461,21 @@ mod tests {
         let before = stop_epoch();
         stop_playback();
         assert!(stop_epoch() > before, "冷启动等待期间的停止要靠它被看见");
+    }
+
+    /// 常速不加参数，命令行与原来相同。偏离 1.0 才加 `-r` 和高质量 `-q 1`。
+    #[test]
+    fn afplay_rate_args_only_when_the_rate_leaves_one() {
+        let args = |rate: f32| {
+            let mut cmd = Command::new("afplay");
+            push_afplay_rate_args(&mut cmd, rate);
+            cmd.get_args().map(|s| s.to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        assert!(args(1.0).is_empty());
+        assert_eq!(args(1.0005), ["-r", "1.0005", "-q", "1"], "契约里合法的小幅变速不能被吞掉");
+        assert_eq!(args(1.15), ["-r", "1.15", "-q", "1"], "f32 格式化不能出现 1.15000004");
+        assert_eq!(args(1.25), ["-r", "1.25", "-q", "1"]);
+        assert_eq!(args(1.3), ["-r", "1.3", "-q", "1"]);
     }
 
     #[test]
@@ -4177,7 +4244,7 @@ mod tests {
         let tones: Vec<&str> = TONE_OPTIONS.iter().map(|o| o.0).collect();
         assert_eq!(
             tones,
-            vec!["warm", "calm", "lively", "serious"],
+            vec!["warm", "calm", "lively", "serious", "crisp"],
             "改这里就必须同时改 TONE_INSTRUCTS"
         );
     }

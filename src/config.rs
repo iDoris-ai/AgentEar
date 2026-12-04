@@ -465,7 +465,7 @@ pub struct Config {
     /// 语系/口音：`zh`（普通话）/ `yue`（粤语）/ `henan`（河南话）/ … / `en-gb` / `th`。
     #[serde(deserialize_with = "lenient")]
     pub tts_style: String,
-    /// 语气/情绪：`warm`（亲切自然，默认）/ `calm` / `lively` / `serious`。
+    /// 语气/情绪：`warm`（亲切自然，默认）/ `calm` / `lively` / `serious` / `crisp`（干练，简报用）。
     ///
     /// ⚠️ **默认 `warm` 是实测挑出来的**：只写语种时 F0 起伏 3.53 半音、
     /// 能量起伏 0.0736；加情绪描述后是 5.57 / 0.1196（+58%/+62%），而且更快。

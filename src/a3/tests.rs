@@ -574,7 +574,7 @@ fn manifest_digest_is_the_raw_file_bytes_and_ignores_app_version() {
     assert_eq!(MANIFEST, &disk[..]);
     assert_eq!(manifest_digest(), manifest_digest_of(&disk));
     let text = std::str::from_utf8(MANIFEST).unwrap();
-    assert!(text.contains("version: \"1\""), "version 是 manifest 自身修订号");
+    assert!(text.contains("version: \"2\""), "version 是 manifest 自身修订号");
     assert!(
         !text.contains(env!("CARGO_PKG_VERSION")),
         "manifest 不许含 app 版本号——否则每次升级都改 digest、断一次配对"

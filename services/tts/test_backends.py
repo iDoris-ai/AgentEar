@@ -161,7 +161,7 @@ class ContractWithRustTests(unittest.TestCase):
 
     def test_tone_keys_match_the_app(self):
         self.assertEqual(
-            sorted(backends.TONE_INSTRUCTS), sorted(["warm", "calm", "lively", "serious"])
+            sorted(backends.TONE_INSTRUCTS), sorted(["warm", "calm", "lively", "serious", "crisp"])
         )
 
     def test_tone_and_style_both_reach_the_instruct(self):
