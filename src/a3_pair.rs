@@ -152,7 +152,7 @@ fn check_attach_support(cli: &Path) -> Result<()> {
     match probe_attach(cli)? {
         AttachSupport::Supported => Ok(()),
         AttachSupport::Unsupported(why) => {
-            bail!("你的 Agent24 版本还不支持附着模块，请升级 Agent24（{why}）")
+            bail!("Agent24 没在运行，或者版本还不支持附着模块：请先打开 Agent24，仍不行再升级（{why}）")
         }
     }
 }
@@ -524,7 +524,18 @@ pub fn execute_plan(
         StartupPlan::Connect => None,
         StartupPlan::Rotate => {
             log::info!("附着 manifest 变了：启动时自动重新注册");
-            rotate().err().map(a3::LinkStatus::NeedsAction)
+            match rotate() {
+                Ok(()) => None,
+                Err(StopReason::ConfirmOnHost) => Some(a3::LinkStatus::NeedsAction(StopReason::ConfirmOnHost)),
+                // 启动时 Agent24 常常还没开（v0.30.0 真机：agent24d 没在跑，CLI 报
+                // `No v1 route`）。这里若直接停在 NeedsAction，连接守护线程就再也不去连，
+                // Agent24 开起来之后也恢复不了，只能手动重新配对。所以交给守护线程：
+                // 它连上后宿主报 manifest 不符 → 再轮换一次；那次还失败才停下要人处理。
+                Err(r) => {
+                    log::warn!("启动时重新注册没成功（{r:?}），等连上 Agent24 时再试一次");
+                    None
+                }
+            }
         }
         StartupPlan::Reissue => {
             log::info!(
@@ -815,6 +826,10 @@ mod tests {
         assert_eq!((rot.get(), re.get()), (0, 2));
         assert_eq!(run(StartupPlan::Rotate, false, true), Some(a3::LinkStatus::NeedsAction(StopReason::ConfirmOnHost)));
         assert_eq!((rot.get(), re.get()), (1, 2));
+        // 启动时轮换失败但不是「要去宿主确认」（典型：Agent24 还没开）→ 不设状态，
+        // 交给连接守护线程，连上后它会再轮换一次。
+        let r2 = execute_plan(StartupPlan::Rotate, || Err(StopReason::Repair), || unreachable!());
+        assert_eq!(r2, None);
         assert_eq!(run(StartupPlan::Connect, true, true), None);
         assert_eq!(run(StartupPlan::Unpaired, true, true), Some(a3::LinkStatus::Unpaired));
         assert_eq!(
