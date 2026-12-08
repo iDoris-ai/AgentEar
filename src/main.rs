@@ -41,6 +41,9 @@ mod input_timings;
 mod timings;
 mod translate;
 mod tray;
+// 声纹引擎（CAM++ ONNX，纯 Rust）。接入在下一个 PR。
+#[allow(dead_code)]
+mod voiceprint;
 
 use crate::kb::KbSink;
 
