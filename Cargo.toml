@@ -30,6 +30,13 @@ arboard = "3.4"
 # 内容寻址（提交协议）
 sha2 = "0.10"
 
+# 声纹引擎：CAM++ ONNX 推理。tract 是纯 Rust 实现，不引入 onnxruntime 这类原生库；
+# 关掉默认的 transformers 特性——声纹模型只用标准 ONNX 算子，少编译一个子 crate。
+tract-onnx = { version = "0.23", default-features = false }
+
+# 声纹 fbank 特征提取用的 FFT（纯 Rust）
+rustfft = "6"
+
 # 基础设施
 anyhow = "1"
 log = "0.4"

@@ -8,6 +8,8 @@ vendor/bin/
 vendor/models/
 *.gguf
 *.wav
+# 声纹引擎的参考值夹具：从 assets/talk-voices 的自举合成音色截段（不是真人录音），测试要用
+!tests/fixtures/voiceprint/*.wav
 
 # 打包产物。dist/ 曾被误提交，里面含 vendor/bin 下的 ASR 二进制
 /dist
