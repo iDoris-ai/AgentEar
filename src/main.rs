@@ -1835,6 +1835,25 @@ fn finish(state: State, store: &store::Store, asr: &dyn engine::AsrEngine) -> Re
         //   · 按键后说话 → 有转写 → 交给 `classify_confirmation` 判词
         // 这也正是原来「录音过短（<0.3s）丢弃」那条路的复用——
         // 那个长度里本来就不可能有话。
+        //
+        // **口令开关开着时短按不能确认**（PR3）：0.3 秒里不可能说出口令，
+        // 短按放行等于 `voiceprint_confirm` 没开。改为念「请说口令确认」，
+        // 待确认保留（让用户在过期前张嘴说口令）。路由判据是纯函数
+        // `voiceprint::session::short_press_blocked`，有真值表钉住。
+        {
+            let cfg_now = config::get();
+            let pending = if host::attached() {
+                host::has_awaiting()
+            } else {
+                has_pending()
+            };
+            if voiceprint::session::short_press_blocked(cfg_now.voiceprint_confirm, pending) {
+                log::info!("短按录音键，但口令确认开着 → 不确认，等用户说口令");
+                speak_notice(&cfg_now, "请说口令确认");
+                tray::set(tray::Status::Idle);
+                return Ok(State::Idle);
+            }
+        }
         if attached_keypress_confirm() {
             tray::set(tray::Status::Idle);
             return Ok(State::Idle);
@@ -1939,6 +1958,59 @@ fn finish(state: State, store: &store::Store, asr: &dyn engine::AsrEngine) -> Re
                 log::debug!("纠错 结束 {:.0}ms", t_correct.elapsed().as_secs_f32() * 1000.0);
                 if let Some(r) = itr.as_mut() {
                     r.correct_ms = Some(input_timings::ms(t_correct.elapsed()));
+                }
+            }
+
+            // —— 声纹口令守卫（PR3）：转写完成、上屏之前，按纯函数路由截下这一轮 ——
+            //
+            // 被截下的轮次（录入样本 / 验证一次 / 口令 / 取消句）**不上屏、不进剪贴板、
+            // 不进知识库与 routes、不走指令表和对话**；raw 音频在上面已经照常提交落盘
+            // （存储层不变量，不动）。日志只写 reason_code 与分数，不写转写原文。
+            {
+                let pending = if host::attached() {
+                    host::has_awaiting()
+                } else {
+                    has_pending()
+                };
+                let is_cancel =
+                    matches!(commands::classify_confirmation(&text), commands::Reply::Cancel);
+                let route = voiceprint::session::route_turn(
+                    voiceprint::session::current_kind(),
+                    cfg.voiceprint_confirm,
+                    pending,
+                    is_cancel,
+                );
+                match route {
+                    voiceprint::session::Route::PassThrough => {}
+                    voiceprint::session::Route::EnrollSample => {
+                        handle_enroll_sample(&cfg, &committed.path);
+                        if let Some(r) = itr.take() {
+                            r.finish("voiceprint");
+                        }
+                        timings::finish("voiceprint");
+                        tray::set(tray::Status::Idle);
+                        return Ok(State::Idle);
+                    }
+                    voiceprint::session::Route::VerifyOnce => {
+                        let outcome = run_voiceprint_verify(&cfg, &committed.path, &text);
+                        speak_notice(&cfg, &outcome.user_message());
+                        voiceprint::session::consume_verify_once();
+                        if let Some(r) = itr.take() {
+                            r.finish("voiceprint");
+                        }
+                        timings::finish("voiceprint");
+                        tray::set(tray::Status::Idle);
+                        return Ok(State::Idle);
+                    }
+                    voiceprint::session::Route::PassphraseGate { is_cancel } => {
+                        handle_passphrase_gate(store, &cfg, &committed.path, &text, is_cancel);
+                        if let Some(r) = itr.take() {
+                            r.finish("voiceprint");
+                        }
+                        timings::finish("voiceprint");
+                        tray::set(tray::Status::Idle);
+                        return Ok(State::Idle);
+                    }
                 }
             }
 
@@ -2618,6 +2690,189 @@ fn run_confirmed(store: &store::Store, cfg: &config::Config, pending: commands::
             println!("⚡ {msg}");
         }
         Err(e) => log::error!("（已确认）指令执行失败: {e:#}"),
+    }
+}
+
+// ------------------------------------------------- 声纹口令接入守护进程（PR3）
+//
+// 定位：防混淆，不是安全认证（实测 VoxCPM 克隆声音能过声纹阈值）。
+// 被截下的轮次不上屏、不进剪贴板/知识库/routes、不走指令表和对话；
+// 日志只写 reason_code 与分数，不写转写原文与规则内容。
+
+/// 念一句提示（声纹口令流程用）：先打印 + 记日志，再尽量用现有 TTS 念——
+/// 没有 TTS / 合成失败就只打印和记日志，不挡流程。**播报单独开线程**，
+/// 不能让 worker 主循环卡在播放上回不了读按键的地方（2026-09-20 那个真 bug）。
+/// 菜单（tray）触发意图时也要念，所以是 `pub(crate)`。
+pub(crate) fn speak_notice(cfg: &config::Config, text: &str) {
+    println!("{text}");
+    log::info!("声纹口令提示：{text}");
+    let engines = talk::Engines::from_config(cfg);
+    let lang = cfg.talk_lang;
+    let line = text.to_string();
+    std::thread::spawn(move || {
+        if let Err(e) = talk::speak(&engines, &line, lang) {
+            log::info!("提示没念出来（没有可用 TTS，已打印到日志）: {e:#}");
+        }
+    });
+}
+
+/// 加载声纹模型做打分器；没装返回 None（调用方用占位 scorer，verify 先报 model_missing）。
+/// 和 CLI `--voiceprint-*` 那条路同一套加载写法。
+fn voiceprint_embedder() -> Result<Option<voiceprint::embed::Embedder>> {
+    if !voiceprint::model::is_installed() {
+        return Ok(None);
+    }
+    let p = voiceprint::model::model_path().context("数据目录未初始化")?;
+    Ok(Some(voiceprint::embed::Embedder::load(&p)?))
+}
+
+/// 跑一次完整验证（守护进程版）：不给转写就拿这一轮的；判定器按配置组装，
+/// mock 引擎 / 边车没起时用 ErrorJudge 顶位，让 verify 走 judge_unavailable 而不是静默放行。
+fn run_voiceprint_verify(
+    cfg: &config::Config,
+    wav_path: &std::path::Path,
+    transcript: &str,
+) -> voiceprint::verify::Outcome {
+    let samples = match voiceprint::wav::read_wav_16k(wav_path) {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!("读口令录音失败: {e:#}");
+            return voiceprint::verify::Outcome::TooShort;
+        }
+    };
+    let data_root = match data_root() {
+        Ok(d) => d,
+        Err(e) => {
+            log::error!("取数据目录失败: {e:#}");
+            return voiceprint::verify::Outcome::ModelMissing;
+        }
+    };
+    let scorer: Box<dyn voiceprint::verify::VoiceScorer> = match voiceprint_embedder() {
+        Ok(Some(e)) => Box::new(e),
+        Ok(None) => Box::new(voiceprint::verify::UnavailableScorer),
+        Err(e) => {
+            log::error!("加载声纹模型失败: {e:#}");
+            Box::new(voiceprint::verify::UnavailableScorer)
+        }
+    };
+    let judge: Box<dyn voiceprint::rule::RuleJudge> =
+        match voiceprint::rule::LlmJudge::from_config(cfg) {
+            Ok(j) => Box::new(j),
+            Err(e) => Box::new(voiceprint::rule::ErrorJudge(format!("{e:#}"))),
+        };
+    voiceprint::verify::verify(cfg, &data_root, scorer.as_ref(), judge.as_ref(), &samples, transcript)
+}
+
+/// 意图 = 录入声纹：把这一轮 raw wav 收进样本；太短不计数，够 3 段就 enroll + save。
+/// 这一轮已被路由截下，不会上屏。
+fn handle_enroll_sample(cfg: &config::Config, wav_path: &std::path::Path) {
+    // 录入样本最短 1.5 s：太短算不出稳定向量，白攒一段噪声进平均
+    let samples = match voiceprint::wav::read_wav_16k(wav_path) {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!("读录入样本失败: {e:#}");
+            speak_notice(cfg, "这段没录上，再说一句");
+            return;
+        }
+    };
+    if (samples.len() as f32) < 1.5 * voiceprint::wav::TARGET_RATE as f32 {
+        speak_notice(cfg, "这句太短，再说一句");
+        return;
+    }
+    let count = voiceprint::session::push_sample(samples);
+    let need = voiceprint::profile::MIN_SAMPLES;
+    if count < need {
+        speak_notice(cfg, &format!("还差 {} 句", need - count));
+        return;
+    }
+    // 够段数：enroll + 落盘，然后清掉意图
+    let Some(collected) = voiceprint::session::take_collected() else {
+        return;
+    };
+    let data_root = match data_root() {
+        Ok(d) => d,
+        Err(e) => {
+            log::error!("取数据目录失败: {e:#}");
+            speak_notice(cfg, "声纹没录上，看日志里的原因");
+            return;
+        }
+    };
+    let embedder = match voiceprint_embedder() {
+        Ok(Some(e)) => e,
+        _ => {
+            // 菜单入口在设置意图前会先确保模型装好；到这里还没有就是被删了
+            log::warn!("录入时声纹模型不在，取消本次录入");
+            speak_notice(cfg, "声纹模型还没下载，先在菜单里点「录入声纹」重下");
+            voiceprint::session::clear_intent();
+            return;
+        }
+    };
+    match voiceprint::profile::enroll(&embedder, &collected)
+        .and_then(|p| voiceprint::profile::save(&data_root, &p).map(|_| p))
+    {
+        Ok(p) => {
+            log::info!("声纹已录入 {} 段", p.samples);
+            voiceprint::session::clear_intent();
+            speak_notice(cfg, "声纹已录入");
+        }
+        Err(e) => {
+            log::error!("声纹录入失败: {e:#}");
+            voiceprint::session::clear_intent();
+            speak_notice(cfg, "声纹没录上，看日志里的原因，可以重录");
+        }
+    }
+}
+
+/// 口令门（`voiceprint_confirm` 开着且有待确认）：这一轮当口令，**不上屏**。
+///
+/// - 是取消句 → 走原取消逻辑（非附着 drop_pending；附着给宿主发 reject），
+///   但取消句同样不上屏，也不把 spoken text 转发给宿主（口令内容不外泄）。
+/// - 否则跑 verify：通过 → 非附着 `run_confirmed`、附着给宿主发 confirm；
+///   不通过 → 念 `user_message()`，**待确认保留**（过期前还能再试）。
+///   模型/档案/规则缺失同样只是念提示 + 保留待确认，不退回「说确认」——
+///   开关开着就要求口令，退回去等于开关没用。
+fn handle_passphrase_gate(
+    store: &store::Store,
+    cfg: &config::Config,
+    wav_path: &std::path::Path,
+    text: &str,
+    is_cancel: bool,
+) {
+    if is_cancel {
+        if host::attached() {
+            if let Some(proposal) = host::take_awaiting_gen() {
+                // 文本不转发：这是取消口令的那句话，不该进宿主
+                if host::reply_to(&proposal, false, None) {
+                    println!("⛔ 已取消（已告诉 Agent24）");
+                } else {
+                    println!("⚠️ 答复没送达 Agent24，刚才那条指令不会执行");
+                }
+            }
+        } else {
+            drop_pending("用户说了取消（口令确认开着）");
+            println!("⛔ 已取消，没有发出去");
+        }
+        return;
+    }
+    let outcome = run_voiceprint_verify(cfg, wav_path, text);
+    // verify 内部已按 reason_code + 分数写了日志；这里只播报用户文案
+    if outcome.passed() {
+        if host::attached() {
+            if let Some(proposal) = host::take_awaiting_gen() {
+                // 口令原文不转发给宿主，只送 confirm 信号
+                if host::reply_to(&proposal, true, None) {
+                    println!("✔ 已确认，交给 Agent24 执行");
+                } else {
+                    println!("⚠️ 确认没送达 Agent24，这条指令不会执行，请重说一遍");
+                }
+            }
+        } else if let Some(pending) = take_pending() {
+            log::info!("口令通过 → 确认「{}」", pending.hit.phrase);
+            run_confirmed(store, cfg, pending);
+        }
+    } else {
+        // 不通过（含 NoProfile/NoRule/ModelMissing）：念提示，待确认保留
+        speak_notice(cfg, &outcome.user_message());
     }
 }
 

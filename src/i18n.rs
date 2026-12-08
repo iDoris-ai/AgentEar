@@ -139,6 +139,24 @@ pub enum Key {
     Agent24Disconnect,
     /// 菜单栏：与 Agent24 断开且停听时，手动回到独立模式（B5）。
     ResumeStandalone,
+    /// 「声纹口令」子菜单标题（不带状态后缀；状态后缀走 `vp_section_title`）。
+    VpSection,
+    /// 子菜单「录入声纹」。
+    VpEnroll,
+    /// 模型下载中，录入项不可点时的标题。
+    VpModelDownloading,
+    /// 子菜单「验证一次」。
+    VpVerifyOnce,
+    /// 验证一次但还没录入声纹时的置灰标题。
+    VpVerifyNeedsProfile,
+    /// 验证一次但还没设规则时的置灰标题。
+    VpVerifyNeedsRule,
+    /// 子菜单「设置口令规则…」。
+    VpSetRule,
+    /// 勾选项「向外动作用口令确认」（`voiceprint_confirm`）。
+    VpConfirmToggle,
+    /// 子菜单「删除声纹」。
+    VpDelete,
 }
 
 /// 设置窗口里 Agent24 连接状态那一行（T6.1.2）。每个状态都要说清**下一步该做什么**。
@@ -350,6 +368,36 @@ pub fn t(lang: Lang, key: Key) -> &'static str {
             "Qwen3-ASR 常驻（每句快约 1.6 秒，多占 1–2.5 GB 内存）",
             "Qwen3-ASR: โหลดค้างไว้ (เร็วขึ้น ≈1.6 วิ ใช้ RAM 1–2.5 GB)",
         ),
+        // 声纹口令菜单（PR3）。定位是防混淆不是安全认证——文案里不许出现「安全」「认证」。
+        K::VpSection => pick(lang, "Voice Passcode", "声纹口令", "รหัสผ่านเสียง"),
+        K::VpEnroll => pick(lang, "Enroll Voiceprint", "录入声纹", "บันทึกลายเสียง"),
+        K::VpModelDownloading => pick(
+            lang,
+            "Downloading voice model…",
+            "声纹模型下载中…",
+            "กำลังดาวน์โหลดโมเดลเสียง…",
+        ),
+        K::VpVerifyOnce => pick(lang, "Verify Once", "验证一次", "ตรวจสอบครั้งเดียว"),
+        K::VpVerifyNeedsProfile => pick(
+            lang,
+            "Verify Once (enroll first)",
+            "验证一次（先录入声纹）",
+            "ตรวจสอบครั้งเดียว (บันทึกลายเสียงก่อน)",
+        ),
+        K::VpVerifyNeedsRule => pick(
+            lang,
+            "Verify Once (set a rule first)",
+            "验证一次（先设置规则）",
+            "ตรวจสอบครั้งเดียว (ตั้งกฎก่อน)",
+        ),
+        K::VpSetRule => pick(lang, "Set Passcode Rule…", "设置口令规则…", "ตั้งกฎรหัสผ่าน…"),
+        K::VpConfirmToggle => pick(
+            lang,
+            "Confirm outward actions by voice",
+            "向外动作用口令确认",
+            "ยืนยันการกระทำที่ส่งออกด้วยเสียง",
+        ),
+        K::VpDelete => pick(lang, "Delete Voiceprint", "删除声纹", "ลบลายเสียง"),
     }
 }
 
@@ -374,6 +422,18 @@ pub fn system_default_device(lang: Lang, name: &str) -> String {
         Lang::Zh => format!("系统默认（{name}）"),
         Lang::Th => format!("ค่าเริ่มต้นของระบบ ({name})"),
     }
+}
+
+/// 「声纹口令」子菜单标题，带状态后缀：未录入 / 已录入 / 已录入且开着口令确认。
+/// `confirm_on` 优先级最高——开关开着时一眼看出「确认中」。
+pub fn vp_section_title(lang: Lang, enrolled: bool, confirm_on: bool) -> String {
+    let base = t(lang, Key::VpSection);
+    let suffix = match (enrolled, confirm_on) {
+        (true, true) => pick(lang, " ✓confirming", " ✓确认中", " ✓กำลังยืนยัน"),
+        (true, false) => pick(lang, " (enrolled)", "（已录入）", " (บันทึกแล้ว)"),
+        (false, _) => pick(lang, " (not enrolled)", "（未录入）", " (ยังไม่บันทึก)"),
+    };
+    format!("{base}{suffix}")
 }
 
 /// 识别语言菜单里的泰语那一项。
@@ -512,7 +572,7 @@ fn fail_reason(lang: Lang, f: crate::download::Fail) -> &'static str {
 mod tests {
     use super::*;
 
-    const ALL_KEYS: [Key; 45] = [
+    const ALL_KEYS: [Key; 54] = [
         Key::TranslateSection,
         Key::TranslateOff,
         Key::TranslateEn,
@@ -558,6 +618,15 @@ mod tests {
         Key::Agent24Connect,
         Key::Agent24Disconnect,
         Key::ResumeStandalone,
+        Key::VpSection,
+        Key::VpEnroll,
+        Key::VpModelDownloading,
+        Key::VpVerifyOnce,
+        Key::VpVerifyNeedsProfile,
+        Key::VpVerifyNeedsRule,
+        Key::VpSetRule,
+        Key::VpConfirmToggle,
+        Key::VpDelete,
     ];
 
     /// 每个状态、每种语言都有字，且按钮文字和状态对得上
