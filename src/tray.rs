@@ -273,6 +273,14 @@ const TAG_THAI_RETRY: isize = 961;
 /// ⚠️ 必须 < `TAG_DEVICE_BASE`（1000），否则会被设备区吞掉。
 const TAG_RECORD_LIMIT_BASE: isize = 970;
 const RECORD_LIMIT_KEYS: [Key; 3] = [Key::RecordLimit5, Key::RecordLimit10, Key::RecordLimit15];
+/// 「声纹口令」子菜单（PR3）：980 录入 / 981 验证一次 / 982 设置规则 / 983 口令确认开关 / 984 删除声纹。
+/// ⚠️ 必须 < `TAG_DEVICE_BASE`（1000），否则会被设备区吞掉。
+const TAG_VP_BASE: isize = 980;
+const TAG_VP_ENROLL: isize = TAG_VP_BASE;
+const TAG_VP_VERIFY: isize = TAG_VP_BASE + 1;
+const TAG_VP_RULE: isize = TAG_VP_BASE + 2;
+const TAG_VP_CONFIRM: isize = TAG_VP_BASE + 3;
+const TAG_VP_DELETE: isize = TAG_VP_BASE + 4;
 /// `+0` 是「系统默认」，`+1..` 对应 `DEVICE_SNAPSHOT` 的下标。
 const TAG_DEVICE_BASE: isize = 1000;
 
@@ -333,6 +341,17 @@ pub fn asr_fallback_active() -> bool {
     ASR_FALLBACK.load(Ordering::Relaxed)
 }
 
+/// 有没有活跃的声纹一次性意图（录入 / 验证一次）。意图进行中菜单栏标题加 🔐，
+/// 完成或作废后摘掉。和 `PENDING` 一样是原子量：工作线程改、主线程 0.5s 定时器读。
+static VP_INTENT: AtomicBool = AtomicBool::new(false);
+
+pub fn set_vp_intent(on: bool) {
+    VP_INTENT.store(on, Ordering::Relaxed);
+}
+
+/// 声纹模型后台下载中：下载期间「录入声纹」菜单项显示「声纹模型下载中…」且不可点。
+static VP_MODEL_DL: AtomicBool = AtomicBool::new(false);
+
 fn title(lang: Lang) -> String {
     let base = match STATUS.load(Ordering::Relaxed) {
         1 => format!("● {}s", SECS.load(Ordering::Relaxed)),
@@ -369,6 +388,18 @@ fn title(lang: Lang) -> String {
     } else {
         base
     };
+    // **声纹意图标记**：录入 / 验证一次进行中加 🔐，完成或作废后去掉
+    // （`voiceprint::session` 在意图状态变化时调 `set_vp_intent`）。
+    // 放在最后：它有 5 分钟时限，和待确认一样是「有事在等你」的标志。
+    if VP_INTENT.load(Ordering::Relaxed) {
+        format!("{}🔐", pending_marked(base))
+    } else {
+        pending_marked(base)
+    }
+}
+
+/// 待确认标记（❓）拼到标题尾巴上。
+fn pending_marked(base: String) -> String {
     if PENDING.load(Ordering::Relaxed) {
         format!("{base}❓")
     } else {
@@ -858,6 +889,26 @@ fn populate(menu: &NSMenu, mtm: MainThreadMarker, target: &MenuTarget) {
         ));
     }
 
+    // —— 声纹口令（PR3）：录入 / 验证一次 / 设置规则 / 口令确认开关 / 删除 ——
+    //
+    // 标题带状态（未录入 / 已录入 / ✓确认中）。置灰规则：验证一次缺档案或缺规则时
+    // 标题里写原因；口令确认开关同样在缺档案或缺规则时不可点（开了也没法用）。
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    {
+        let root = store_root();
+        let enrolled = vp_enrolled(&root);
+        let vp_item = item(
+            mtm,
+            target,
+            &i18n::vp_section_title(lang, enrolled, cfg.voiceprint_confirm),
+            -1,
+            false,
+        );
+        vp_item.setEnabled(true);
+        submenu(mtm, &vp_item, voiceprint_menu_entries(mtm, target, lang, &cfg, enrolled));
+        menu.addItem(&vp_item);
+    }
+
     // —— 设置…（原生窗口）——
     //
     // 2026-09-23（jason 拍板）：菜单栏越堆越长，「自动上屏」以下那一串
@@ -909,6 +960,150 @@ fn mode_for_tag(tag: isize) -> Option<config::TalkMode> {
     usize::try_from(index)
         .ok()
         .and_then(|i| config::TalkMode::ALL.get(i).copied())
+}
+
+/// 有没有录入声纹：档案文件存在就算（菜单展开是主线程，只 stat 不解析——
+/// 和术语表那条路同一个理由，别在菜单回调里读盘解析）。
+fn vp_enrolled(root: &std::path::Path) -> bool {
+    crate::voiceprint::profile::path_of(root).exists()
+}
+
+/// 有没有设置口令规则（内容不读不打日志，只看是不是非空）。
+fn vp_rule_set(cfg: &config::Config) -> bool {
+    cfg.voiceprint_rule.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+}
+
+/// 「声纹口令」子菜单内容。tag < 0 = 纯展示不可点（置灰并写原因）。
+fn voiceprint_menu_entries(
+    mtm: MainThreadMarker,
+    target: &MenuTarget,
+    lang: Lang,
+    cfg: &config::Config,
+    enrolled: bool,
+) -> Vec<Retained<NSMenuItem>> {
+    let rule_set = vp_rule_set(cfg);
+    let mut items = Vec::new();
+    // 录入声纹：模型下载中显示「下载中…」且不可点；没装时点它 = 后台先下模型
+    if VP_MODEL_DL.load(Ordering::Relaxed) {
+        items.push(item(mtm, target, i18n::t(lang, Key::VpModelDownloading), -1, false));
+    } else {
+        items.push(item(mtm, target, i18n::t(lang, Key::VpEnroll), TAG_VP_ENROLL, false));
+    }
+    // 验证一次：没录入 / 没规则时置灰并在标题里写原因
+    let verify = if !enrolled {
+        item(mtm, target, i18n::t(lang, Key::VpVerifyNeedsProfile), -1, false)
+    } else if !rule_set {
+        item(mtm, target, i18n::t(lang, Key::VpVerifyNeedsRule), -1, false)
+    } else {
+        item(mtm, target, i18n::t(lang, Key::VpVerifyOnce), TAG_VP_VERIFY, false)
+    };
+    items.push(verify);
+    items.push(item(mtm, target, i18n::t(lang, Key::VpSetRule), TAG_VP_RULE, false));
+    // 勾选项：向外动作用口令确认。没录入或没规则时不可点（开了也没法用）
+    let toggle = item(mtm, target, i18n::t(lang, Key::VpConfirmToggle), TAG_VP_CONFIRM, cfg.voiceprint_confirm);
+    if !enrolled || !rule_set {
+        toggle.setEnabled(false);
+    }
+    items.push(toggle);
+    items.push(item(mtm, target, i18n::t(lang, Key::VpDelete), TAG_VP_DELETE, false));
+    items
+}
+
+/// 点「录入声纹」：模型没装就后台先下（菜单项同时变「下载中…」不可点），
+/// 装好才设 Enroll 意图并念提示。模型已装则直接开始录入。
+fn voiceprint_enroll_clicked() {
+    if crate::voiceprint::model::is_installed() {
+        crate::voiceprint::session::start_enroll();
+        let cfg = config::get();
+        crate::speak_notice(&cfg, "请按录音键，随便说三句话，每句两秒以上");
+        return;
+    }
+    if VP_MODEL_DL.swap(true, Ordering::SeqCst) {
+        return; // 已经在下了，别开第二条
+    }
+    log::info!("声纹模型没装，后台开始下载（28 MB）");
+    crate::speak_notice(&config::get(), "先下载声纹模型，好了会提示你开始说");
+    std::thread::spawn(|| {
+        let r = crate::voiceprint::model::fetch_blocking();
+        VP_MODEL_DL.store(false, Ordering::SeqCst);
+        match r {
+            // 用户点的是「录入声纹」：下完直接接着录，不要求再点一次
+            Ok(p) => {
+                log::info!("声纹模型已装好：{}", p.display());
+                crate::voiceprint::session::start_enroll();
+                crate::speak_notice(&config::get(), "请按录音键，随便说三句话，每句两秒以上");
+            }
+            Err(e) => {
+                log::error!("声纹模型下载失败: {e:#}");
+                crate::speak_notice(&config::get(), "声纹模型下载失败，看日志里的原因");
+            }
+        }
+    });
+}
+
+/// 点「验证一次」：设意图并念「请说口令」（菜单保证档案和规则都在时才可点）。
+fn voiceprint_verify_clicked() {
+    crate::voiceprint::session::start_verify_once();
+    let cfg = config::get();
+    crate::speak_notice(&cfg, "请说口令");
+}
+
+/// 点「设置口令规则…」：osascript 弹框收一行（密文输入）。空 = 不改；点取消（退出码非 0）也不改。
+/// **规则内容不打日志**，只记「改了 / 没改」和字数。弹框阻塞，必须开线程——
+/// 这是 AppKit 主线程，卡住会冻住整个菜单栏。
+fn voiceprint_set_rule() {
+    std::thread::spawn(|| {
+        // 文案里给写法说明；双引号在 AppleScript 字符串里要转义，所以示例用中文引号
+        let script = "display dialog \"设置口令规则。写法示例：木头做的物体 + 两位数字；「吃饭」+ 三位数字。留空 = 不修改。\" default answer \"\" with hidden answer";
+        let out = std::process::Command::new("/usr/bin/osascript")
+            .arg("-e")
+            .arg(script)
+            .output();
+        let Ok(o) = out else {
+            log::error!("弹口令规则输入框失败（osascript 起不来）");
+            return;
+        };
+        if !o.status.success() {
+            log::info!("用户取消了设置口令规则，不修改");
+            return;
+        }
+        let stdout = String::from_utf8_lossy(&o.stdout);
+        // display dialog 成功时输出形如 `button returned:OK, text returned:…`
+        let Some(pos) = stdout.find("text returned:") else {
+            log::warn!("osascript 返回里没有 text returned 字段：{stdout:?}");
+            return;
+        };
+        let text = stdout[pos + "text returned:".len()..].trim().to_string();
+        if text.is_empty() {
+            log::info!("口令规则输入为空，不修改");
+            return;
+        }
+        // 写坏的分段规则（空段、固定词去掉标点后为空）当场拒，别等验证时才发现
+        if let Err(e) = crate::voiceprint::template::parse(&text) {
+            log::warn!("口令规则写法不对，没有保存: {e:#}");
+            crate::speak_notice(&config::get(), "规则写法不对，没有保存，请重新设置");
+            return;
+        }
+        config::update(|c| c.voiceprint_rule = Some(text.clone()));
+        // 只记字数，不记内容
+        log::info!("口令规则已更新（{} 个字）", text.chars().count());
+        crate::speak_notice(&config::get(), "口令规则已保存");
+    });
+}
+
+/// 点「删除声纹」：删档案，同时把口令确认开关关掉（没档案了开关没意义）。
+fn voiceprint_delete() {
+    let root = store_root();
+    match crate::voiceprint::profile::delete(&root) {
+        Ok(true) => log::info!("声纹档案已删除"),
+        Ok(false) => log::info!("本来就没有声纹档案"),
+        Err(e) => {
+            log::error!("删除声纹档案失败: {e:#}");
+            return;
+        }
+    }
+    config::update(|c| c.voiceprint_confirm = false);
+    log::info!("向外动作口令确认已随档案删除一起关闭");
 }
 
 fn translate_key(t: config::InputTranslate) -> Key {
@@ -1193,6 +1388,15 @@ fn handle(tag: isize, mtm: MainThreadMarker) {
         TAG_OPEN_DATA => open_path(DATA_ROOT.get().cloned()),
         TAG_OPEN_LOG => open_path(DATA_ROOT.get().map(|r| r.join("agentear.log"))),
         TAG_OPEN_SETTINGS => open_settings_window(mtm),
+        TAG_VP_ENROLL => voiceprint_enroll_clicked(),
+        TAG_VP_VERIFY => voiceprint_verify_clicked(),
+        TAG_VP_RULE => voiceprint_set_rule(),
+        TAG_VP_CONFIRM => {
+            let on = !config::get().voiceprint_confirm;
+            config::update(|c| c.voiceprint_confirm = on);
+            log::info!("向外动作口令确认：{}", if on { "开（下次向外动作要求说口令）" } else { "关" });
+        }
+        TAG_VP_DELETE => voiceprint_delete(),
         TAG_QUIT => {
             log::info!("从菜单退出");
             // 收拾**我们自己拉起的**边车。不是我们拉起的一律不动——
