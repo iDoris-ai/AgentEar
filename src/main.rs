@@ -76,8 +76,10 @@ const KNOWN_FLAGS: &[&str] = &[
     "--fetch-qwen3", "--fetch-thai", "--gap-ms", "--help", "--hold", "--host", "--json", "--lang",
     "--last", "--mas-probe", "--mas-probe-run", "--match-command", "--name", "--no-auto-paste",
     "--no-stream", "--only", "--rate", "--reindex", "--repeat", "--replay-kb", "--reply",
-    "--run-command", "--runs", "--say", "--search", "--talk-turn", "--timings", "--to",
+    "--run-command", "--runs", "--say", "--search", "--talk-turn", "--text", "--timings", "--to",
     "--transcribe", "--translate", "--url", "--value", "--version",
+    "--voiceprint-enroll", "--voiceprint-fetch", "--voiceprint-rule", "--voiceprint-score",
+    "--voiceprint-verify",
 ];
 
 const USAGE: &str = "用法: agentear [子命令]\n\
@@ -90,6 +92,11 @@ const USAGE: &str = "用法: agentear [子命令]\n\
   --talk-turn <wav>        完整一轮对话（ASR -> LLM -> TTS）\n\
   --ask <文字> / --say <文字>   文字问答 / 只测 TTS\n\
   --translate <文字> --to en|zh|th\n\
+  --voiceprint-fetch       下载声纹模型\n\
+  --voiceprint-enroll <a.wav> <b.wav> <c.wav>…   录入声纹（至少 3 段）\n\
+  --voiceprint-rule [规则]   设置口令规则（不跟值 = 只报告是否已设，不打印内容）\n\
+  --voiceprint-verify <wav> [--text <转写>]      验证一段录音（过 exit 0，否则 exit 1）\n\
+  --voiceprint-score <a.wav> <b.wav>   只打印两段的声纹余弦（调试用）\n\
   --classify <文字>        给文字分类\n\
   --search <词> / --reindex / --replay-kb   知识库检索与重建\n\
   --commands / --add-command / --match-command / --run-command   语音指令表\n\
@@ -915,6 +922,188 @@ fn main() -> Result<()> {
                 std::process::exit(1);
             }
         }
+    }
+
+    // ---- 声纹 + 规则口令（防混淆，不是安全认证）----
+    //
+    // 一次验证 = 一段录音：ASR 转写 → 声纹分数 ≥ 阈值 → 规则口令（LLM 判）→
+    // 防重放，都过才算过。CLI 自测一律配 AGENTEAR_DATA 指向临时目录。
+
+    // `--voiceprint-fetch`：下载 CAM++ 声纹模型，打印路径与 sha。
+    if args.iter().any(|a| a == "--voiceprint-fetch") {
+        let p = voiceprint::model::fetch_blocking()?;
+        println!("声纹模型已就绪：{}", p.display());
+        println!(
+            "sha256：{}（{} 字节）",
+            voiceprint::model::MODEL_SHA256,
+            voiceprint::model::MODEL_BYTES
+        );
+        return Ok(());
+    }
+
+    // 取某个 flag 之后、直到下一个 `--xxx` 之前的位置参数（wav 路径列表）。
+    fn positional_after(args: &[String], flag: &str) -> Vec<String> {
+        let Some(i) = args.iter().position(|a| a == flag) else {
+            return Vec::new();
+        };
+        args[i + 1..]
+            .iter()
+            .take_while(|a| !a.starts_with("--"))
+            .cloned()
+            .collect()
+    }
+
+    // 加载声纹模型做打分器；没装时返回 None（调用方用占位 scorer，verify 会先报 model_missing）。
+    fn load_embedder() -> Result<Option<voiceprint::embed::Embedder>> {
+        if !voiceprint::model::is_installed() {
+            return Ok(None);
+        }
+        let p = voiceprint::model::model_path().context("数据目录未初始化")?;
+        Ok(Some(voiceprint::embed::Embedder::load(&p)?))
+    }
+
+    // `--voiceprint-enroll a.wav b.wav c.wav …`：录入（≥3 段），打印每段与平均向量的余弦。
+    if args.iter().any(|a| a == "--voiceprint-enroll") {
+        let wavs = positional_after(&args, "--voiceprint-enroll");
+        if wavs.len() < voiceprint::profile::MIN_SAMPLES {
+            anyhow::bail!(
+                "--voiceprint-enroll 至少要跟 {} 段 wav，收到 {} 段",
+                voiceprint::profile::MIN_SAMPLES,
+                wavs.len()
+            );
+        }
+        let Some(embedder) = load_embedder()? else {
+            anyhow::bail!("声纹模型没装，先跑 --voiceprint-fetch");
+        };
+        let mut samples = Vec::with_capacity(wavs.len());
+        for w in &wavs {
+            samples.push(voiceprint::wav::read_wav_16k(w)?);
+        }
+        let profile = voiceprint::profile::enroll(&embedder, &samples)?;
+        for (i, s) in samples.iter().enumerate() {
+            let e = embedder.embed(s)?;
+            println!(
+                "第 {} 段（{}）：与平均向量余弦 {:.4}",
+                i + 1,
+                wavs[i],
+                voiceprint::embed::cosine(&e, &profile.embedding)
+            );
+        }
+        voiceprint::profile::save(&data_root, &profile)?;
+        println!(
+            "已录入 {} 段，档案存到 {}（0600）",
+            profile.samples,
+            voiceprint::profile::path_of(&data_root).display()
+        );
+        return Ok(());
+    }
+
+    // `--voiceprint-rule "<规则>"`：写入配置；后面不跟值 = 只报告是否已设（不打印规则内容）。
+    if args.iter().any(|a| a == "--voiceprint-rule") {
+        let words = positional_after(&args, "--voiceprint-rule");
+        if words.len() > 1 {
+            // 没加引号时 shell 会把「木头做的物体 + 两位数字」拆成好几个参数，只存第一个就是半条规则
+            anyhow::bail!("口令规则要用引号包成一个参数：--voiceprint-rule \"木头做的物体 + 两位数字\"");
+        }
+        match words.first().map(|v| v.trim()).filter(|v| !v.is_empty()) {
+            Some(v) => {
+                // 写坏的分段规则当场报出来（不打印规则内容）
+                voiceprint::template::parse(v).context("口令规则写法不对")?;
+                let v = v.to_string();
+                config::update(|c| c.voiceprint_rule = Some(v.clone()));
+                println!(
+                    "已写入口令规则（{} 个字）。内容不打印，要看就打开 config.json",
+                    v.chars().count()
+                );
+            }
+            None => {
+                let set = config::get()
+                    .voiceprint_rule
+                    .as_deref()
+                    .is_some_and(|r| !r.trim().is_empty());
+                println!(
+                    "口令规则：{}",
+                    if set {
+                        "已设置（内容不打印，打开 config.json 查看）"
+                    } else {
+                        "未设置——用 --voiceprint-rule \"<规则>\" 设置"
+                    }
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    // `--voiceprint-verify x.wav [--text "<转写>"]`：不给 --text 就走守护进程同一个
+    // asr.transcribe 转写。打印转写、分数、结果；通过 exit 0，否则 exit 1。
+    if args.iter().any(|a| a == "--voiceprint-verify") {
+        let wav = flag_value(&args, "--voiceprint-verify")
+            .filter(|v| !v.starts_with("--"))
+            .ok_or_else(|| anyhow::anyhow!("--voiceprint-verify 后面要跟 wav 路径"))?
+            .to_string();
+        let samples = voiceprint::wav::read_wav_16k(&wav)?;
+        let transcript = if args.iter().any(|a| a == "--text") {
+            flag_value(&args, "--text")
+                .filter(|t| !t.starts_with("--"))
+                .ok_or_else(|| anyhow::anyhow!("--text 后面要跟转写文字"))?
+                .to_string()
+        } else {
+            asr.transcribe(std::path::Path::new(&wav), cfg.asr_lang)?.text
+        };
+        // 模型没装时 verify 会先报 model_missing，打分器用占位顶上
+        let scorer: Box<dyn voiceprint::verify::VoiceScorer> = match load_embedder()? {
+            Some(e) => Box::new(e),
+            None => Box::new(voiceprint::verify::UnavailableScorer),
+        };
+        // mock 引擎没有判定模型：用 ErrorJudge 顶位，让 verify 走 judge_unavailable
+        let judge: Box<dyn voiceprint::rule::RuleJudge> =
+            match voiceprint::rule::LlmJudge::from_config(&cfg) {
+                Ok(j) => Box::new(j),
+                Err(e) => Box::new(voiceprint::rule::ErrorJudge(format!("{e:#}"))),
+            };
+        let outcome = voiceprint::verify::verify(
+            &cfg,
+            &data_root,
+            scorer.as_ref(),
+            judge.as_ref(),
+            &samples,
+            &transcript,
+        );
+        println!("转写：{transcript}");
+        if let Some(s) = outcome.score() {
+            println!("声纹分数：{s:.4}（阈值 {:.2}）", cfg.voiceprint_threshold);
+        }
+        println!("结果：{}（{}）", outcome.reason_code(), outcome.user_message());
+        // 命令行是本人在自己机器上调试，把判定理由 / 错误原因也打出来（守护进程不念这些）
+        match &outcome {
+            voiceprint::verify::Outcome::RuleFailed { why, .. } => println!("判定理由：{why}"),
+            voiceprint::verify::Outcome::JudgeUnavailable { err, .. } => println!("判定失败原因：{err}"),
+            _ => {}
+        }
+        if outcome.passed() {
+            return Ok(());
+        }
+        std::process::exit(1);
+    }
+
+    // `--voiceprint-score a.wav b.wav`：只打印两段的声纹余弦（调试用）。
+    if args.iter().any(|a| a == "--voiceprint-score") {
+        let wavs = positional_after(&args, "--voiceprint-score");
+        if wavs.len() != 2 {
+            anyhow::bail!("--voiceprint-score 要跟两个 wav 路径，收到 {}", wavs.len());
+        }
+        let Some(embedder) = load_embedder()? else {
+            anyhow::bail!("声纹模型没装，先跑 --voiceprint-fetch");
+        };
+        let a = embedder.embed(&voiceprint::wav::read_wav_16k(&wavs[0])?)?;
+        let b = embedder.embed(&voiceprint::wav::read_wav_16k(&wavs[1])?)?;
+        println!(
+            "cos({} , {}) = {:.6}",
+            wavs[0],
+            wavs[1],
+            voiceprint::embed::cosine(&a, &b)
+        );
+        return Ok(());
     }
 
     if args.iter().any(|a| a == "--say") {
@@ -3370,6 +3559,11 @@ fn init_logging() {
         env_logger::Env::default().default_filter_or("debug"),
     );
     b.format_timestamp_millis();
+    // 声纹推理用的 tract 在 debug 级别每编译一次模型打约 2300 行优化日志，
+    // 而本进程默认是 debug：不压住的话每验证一次口令就往 agentear.log 灌两千多行。
+    for m in ["tract_core", "tract_hir", "tract_onnx", "tract_linalg", "tract_data", "tract_nnef"] {
+        b.filter_module(m, log::LevelFilter::Warn);
+    }
 
     if let Ok(root) = data_root() {
         let _ = std::fs::create_dir_all(&root);
@@ -3500,14 +3694,25 @@ const TEXT_ONLY_SUBCOMMANDS: &[&str] = &[
     "--timings",
     "--diagnose",
     "--fetch-thai",
+    // 声纹子命令本身不转写：enroll/score 只算向量，fetch 只下模型，rule 只改配置。
+    // --voiceprint-verify 带 --text 时转写由调用方给、也不需要 ASR（见下方特判）。
+    "--voiceprint-enroll",
+    "--voiceprint-fetch",
+    "--voiceprint-rule",
+    "--voiceprint-score",
 ];
 
 /// 这次运行要不要先做 ASR 依赖检查。守护进程（无子命令）和一切会转写的子命令都要；
 /// 只有纯文字的子命令不要。**同时带了会转写的子命令时仍然要**（保守方向）。
 fn needs_asr_preflight(args: &[String]) -> bool {
     const NEEDS_AUDIO: &[&str] = &["--transcribe", "--talk-turn", "--add-command-wav", "--asr-bench"];
-    let text_only = args.iter().any(|a| TEXT_ONLY_SUBCOMMANDS.contains(&a.as_str()));
-    let audio = args.iter().any(|a| NEEDS_AUDIO.contains(&a.as_str()));
+    // --voiceprint-verify 不带 --text 时要走守护进程同一个 asr.transcribe，算会转写的
+    let vp_verify = args.iter().any(|a| a == "--voiceprint-verify");
+    let vp_verify_with_text = vp_verify && args.iter().any(|a| a == "--text");
+    let text_only = vp_verify_with_text
+        || args.iter().any(|a| TEXT_ONLY_SUBCOMMANDS.contains(&a.as_str()));
+    let audio =
+        args.iter().any(|a| NEEDS_AUDIO.contains(&a.as_str())) || (vp_verify && !vp_verify_with_text);
     !text_only || audio
 }
 

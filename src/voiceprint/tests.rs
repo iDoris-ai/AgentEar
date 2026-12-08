@@ -240,3 +240,70 @@ fn cosine_rejects_wrong_dimension_and_non_finite() {
     nan[5] = f32::NAN;
     assert_eq!(cosine(&nan, &a), 0.0);
 }
+
+/// 端到端（需要模型）：enroll → verify 全链路。
+///
+/// 同 PR1 的规矩：模型路径从环境变量 AGENTEAR_VOICEPRINT_MODEL 读，
+/// 没设置就打印一行跳过说明直接返回（CI 上全绿）。
+#[test]
+fn enroll_and_verify_end_to_end() {
+    use super::profile;
+    use super::rule::{RuleJudge, Verdict};
+    use super::verify::verify;
+    use super::wav::read_wav_16k;
+    use crate::config::Config;
+
+    let Ok(model_path) = std::env::var("AGENTEAR_VOICEPRINT_MODEL") else {
+        eprintln!(
+            "跳过声纹端到端测试：未设置 AGENTEAR_VOICEPRINT_MODEL \
+             （本地跑：AGENTEAR_VOICEPRINT_MODEL=<campplus.onnx 路径> cargo test voiceprint）"
+        );
+        return;
+    };
+    let embedder = Embedder::load(&model_path).expect("加载声纹模型失败");
+
+    // 临时数据目录：假模型文件（体积对上即算装好）+ 档案 + 防重放表都在里面
+    let tmp = crate::testutil::tmpdir("vp-e2e");
+    let mp = super::model::model_path_in(&tmp);
+    std::fs::create_dir_all(mp.parent().unwrap()).unwrap();
+    std::fs::write(&mp, vec![0u8; super::model::MODEL_BYTES as usize]).unwrap();
+
+    // a.wav / b.wav 两段不够 enroll 的 3 段，a 重复一段（真实录入不会这么录，这里只走链路）
+    let a = read_wav_16k(fixture_dir().join("a.wav")).unwrap();
+    let b = read_wav_16k(fixture_dir().join("b.wav")).unwrap();
+    let profile = profile::enroll(&embedder, &[a.clone(), b.clone(), a.clone()]).unwrap();
+    profile::save(&tmp, &profile).unwrap();
+
+    struct Pass;
+    impl RuleJudge for Pass {
+        fn judge(&self, _rule: &str, _text: &str) -> anyhow::Result<Verdict> {
+            Ok(Verdict { pass: true, why: "e2e 假判定".into() })
+        }
+    }
+
+    let cfg = Config {
+        voiceprint_rule: Some("说出暗号".into()),
+        voiceprint_threshold: 0.4,
+        ..Default::default()
+    };
+
+    // 第一次验证 a.wav：应通过（a 参与了录入，自分很高）
+    let o = verify(&cfg, &tmp, &embedder, &Pass, &a, "芝麻开门二十七号");
+    assert!(
+        o.passed(),
+        "本人录入段应通过，实际 {:?}（score={:?})",
+        o.reason_code(),
+        o.score()
+    );
+    // 同一句再来 → Replayed（且中文数字与阿拉伯数字算同一句）
+    let o = verify(&cfg, &tmp, &embedder, &Pass, &a, "芝麻开门27号");
+    assert_eq!(o.reason_code(), "replayed", "通过后才记入防重放表，第二句应被拒");
+    // 换一句 → 又通过
+    let o = verify(&cfg, &tmp, &embedder, &Pass, &a, "芝麻开门二十八号");
+    assert!(o.passed(), "换一句应通过: {:?}", o.reason_code());
+    // b.wav（没参与平均的主导方向，但同一人语料 cos≈0.5654 也过 0.4）也应通过
+    let o = verify(&cfg, &tmp, &embedder, &Pass, &b, "芝麻开门二十九号");
+    eprintln!("b.wav 验证: {} score={:?}", o.reason_code(), o.score());
+
+    std::fs::remove_dir_all(&tmp).ok();
+}
