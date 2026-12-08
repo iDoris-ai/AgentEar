@@ -508,6 +508,26 @@ pub struct Config {
     /// 接真实天气源属于集成方（R3 外壳层），不在本项目职责内。
     #[serde(deserialize_with = "lenient")]
     pub talk_weather_note: Option<String>,
+
+    // ------------------------------------------------------------------
+    // 声纹 + 规则口令（防混淆，不是安全认证——实测 VoxCPM 克隆声音能过声纹）。
+    // 下列字段缺键 = 默认，老用户升级上来一个字节不变。
+    // ------------------------------------------------------------------
+    /// 规则口令（自然语言），由本地 LLM 判转写符不符合。`None` = 没设，验证报 no_rule。
+    /// 内容只存 config.json，CLI 与日志都不打印它。
+    #[serde(deserialize_with = "lenient")]
+    pub voiceprint_rule: Option<String>,
+    /// 声纹余弦阈值。**默认 0.4**：实测 1.5 s 口令本人中位数 0.60、他人最高 0.29，
+    /// 0.4 时错拒约 5%、错放 0/300（FLEURS 普通话 300 段）；VoxCPM 克隆 0.48–0.64 会通过。
+    #[serde(deserialize_with = "lenient_voiceprint_threshold")]
+    pub voiceprint_threshold: f32,
+    /// 通过声纹 + 口令后，向外动作要不要再二次确认。**默认 false**；
+    /// 本字段先落地，接入二次确认逻辑在后续 PR。
+    #[serde(deserialize_with = "lenient_voiceprint_confirm")]
+    pub voiceprint_confirm: bool,
+    /// 防重放窗口（天）。同一句（归一化后）在这个窗口内用过就拒。默认 30。
+    #[serde(deserialize_with = "lenient_voiceprint_replay_days")]
+    pub voiceprint_replay_days: u32,
 }
 
 fn default_talk_timeout_secs() -> u64 {
@@ -568,6 +588,41 @@ fn default_tts_tone() -> String {
 
 fn default_kb_enabled() -> bool {
     true
+}
+
+/// 声纹口令阈值的默认值。
+///
+/// **实测依据**（1.5 s 口令）：本人中位数 0.60、他人最高 0.29；
+/// 0.4 时错拒约 5%、错放 0/300（FLEURS 普通话 300 段）。
+/// ⚠️ VoxCPM 克隆声音实测 0.48–0.64，**会通过**——这套验证是防混淆不是安全认证。
+fn default_voiceprint_threshold() -> f32 {
+    0.4
+}
+
+fn default_voiceprint_replay_days() -> u32 {
+    30
+}
+
+fn lenient_voiceprint_threshold<'de, D: Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v)
+        .ok()
+        .filter(|t: &f32| *t > 0.0 && *t <= 1.0)
+        .unwrap_or_else(default_voiceprint_threshold))
+}
+
+fn lenient_voiceprint_confirm<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).unwrap_or(false))
+}
+
+fn lenient_voiceprint_replay_days<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    // 0 天 = 只防同一秒内的重放，等于关掉；上限十年防溢出
+    Ok(serde_json::from_value(v)
+        .ok()
+        .filter(|d: &u32| (1..=3650).contains(d))
+        .unwrap_or_else(default_voiceprint_replay_days))
 }
 
 fn lenient_kb_enabled<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
@@ -709,6 +764,10 @@ impl Default for Config {
             talk_timeout_secs: default_talk_timeout_secs(),
             talk_city: default_talk_city(),
             talk_weather_note: None,
+            voiceprint_rule: None,
+            voiceprint_threshold: default_voiceprint_threshold(),
+            voiceprint_confirm: false,
+            voiceprint_replay_days: default_voiceprint_replay_days(),
         }
     }
 }
@@ -845,7 +904,24 @@ fn save(cfg: &Config) -> Result<()> {
     // 共享一个 `.tmp` 路径的话，两边的写和 rename 会互相踩，
     // 甚至把对方写了一半的内容 rename 成正式配置。
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, json).with_context(|| format!("写 {} 失败", tmp.display()))?;
+    // 0600：里面有声纹口令规则，同机其他用户不该读到
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("建 {} 失败", tmp.display()))?;
+        f.write_all(json.as_bytes()).with_context(|| format!("写 {} 失败", tmp.display()))?;
+    }
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("设 {} 权限失败", tmp.display()))?;
+    }
     std::fs::rename(&tmp, path).context("rename 配置文件失败")?;
     Ok(())
 }
@@ -1177,6 +1253,45 @@ mod tests {
             assert_eq!(c.record_limit_secs, 300, "{bad}");
             assert!(!c.auto_paste, "{bad}");
         }
+    }
+
+    /// 声纹口令四个字段：缺键 = 默认（老用户不变），坏值只丢自己，往返不变。
+    #[test]
+    fn voiceprint_fields_default_and_roundtrip() {
+        let c = Config::default();
+        assert_eq!(c.voiceprint_rule, None);
+        assert!((c.voiceprint_threshold - 0.4).abs() < 1e-6);
+        assert!(!c.voiceprint_confirm);
+        assert_eq!(c.voiceprint_replay_days, 30);
+        // 老配置没有这些键：全部默认
+        let c: Config = serde_json::from_str(r#"{"retention_days": 7}"#).unwrap();
+        assert_eq!(c.voiceprint_rule, None);
+        assert!((c.voiceprint_threshold - 0.4).abs() < 1e-6);
+        assert!(!c.voiceprint_confirm);
+        assert_eq!(c.voiceprint_replay_days, 30);
+        assert_eq!(c.retention_days, 7, "别的字段不受影响");
+        // 坏值只丢自己：阈值必须在 (0,1]，窗口得是正整数
+        let c: Config = serde_json::from_str(
+            r#"{"voiceprint_threshold": 5.0, "voiceprint_replay_days": "三十", "voiceprint_confirm": "yes", "retention_days": 7}"#,
+        )
+        .unwrap();
+        assert!((c.voiceprint_threshold - 0.4).abs() < 1e-6, "非法阈值退回 0.4");
+        assert_eq!(c.voiceprint_replay_days, 30, "非法窗口退回 30");
+        assert!(!c.voiceprint_confirm, "非法 bool 退回 false");
+        assert_eq!(c.retention_days, 7);
+        // 往返
+        let c = Config {
+            voiceprint_rule: Some("说出暗号芝麻开门".into()),
+            voiceprint_threshold: 0.55,
+            voiceprint_confirm: true,
+            voiceprint_replay_days: 7,
+            ..Default::default()
+        };
+        let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back.voiceprint_rule.as_deref(), Some("说出暗号芝麻开门"));
+        assert!((back.voiceprint_threshold - 0.55).abs() < 1e-6);
+        assert!(back.voiceprint_confirm);
+        assert_eq!(back.voiceprint_replay_days, 7);
     }
 
     #[test]
