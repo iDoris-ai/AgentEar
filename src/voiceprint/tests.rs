@@ -13,13 +13,13 @@ use std::time::Instant;
 use serde::Deserialize;
 
 use super::embed::{cosine, Embedder, EMBED_DIM, MIN_FRAMES};
-use super::fbank::{FbankComputer, NUM_BINS};
+use super::fbank::{FbankComputer, FbankOptions, NUM_BINS};
 
 /// fbank 与参考值的逐元素误差阈值（任务定死的，不许放宽）
 const FBANK_TOL: f32 = 1e-3;
 /// embedding 与参考值的余弦相似度下限
 const EMB_COS_TOL: f32 = 0.999;
-/// cos(a,b) 与参考值 0.5654 的允许偏差
+/// cos(a,b) 与参考值的允许偏差
 const COS_AB_TOL: f32 = 0.005;
 
 fn fixture_dir() -> PathBuf {
@@ -46,6 +46,20 @@ struct RefEntry {
     fbank_first3: Vec<Vec<f32>>,
     fbank_mean: Vec<f32>,
     embedding: Vec<f32>,
+    /// 参考 embedding 的 L2 范数（模型原始输出，未归一化）
+    embedding_norm: f32,
+    /// `Embedder` 实际用的 sherpa 参数（snip_edges=false、high_freq=-400）下的 fbank 参考值
+    sherpa: SherpaRef,
+}
+
+#[derive(Deserialize)]
+struct SherpaRef {
+    frames: usize,
+    /// 第一帧：起点在音频之前，靠边缘反射补采样
+    fbank_first: Vec<f32>,
+    /// 最后一帧：终点越过音频末尾，同样靠反射
+    fbank_last: Vec<f32>,
+    fbank_mean: Vec<f32>,
 }
 
 #[derive(Deserialize)]
@@ -119,6 +133,47 @@ fn too_short_audio_yields_too_few_frames() {
     assert!(computer.num_frames(samples.len()) < MIN_FRAMES);
 }
 
+/// 逐元素比较，返回最大误差
+fn max_abs_diff(got: &[f32], want: &[f32]) -> f32 {
+    assert_eq!(got.len(), want.len(), "长度不同");
+    got.iter().zip(want).map(|(g, w)| (g - w).abs()).fold(0.0, f32::max)
+}
+
+/// `Embedder` 用的是 sherpa 那组参数：不需要模型也要在 CI 里守住它
+/// （帧数取整、首末帧的边缘反射、7600 Hz 上限都靠这条测试兜）。
+#[test]
+fn sherpa_profile_fbank_matches_reference() {
+    let reference = reference();
+    let computer = FbankComputer::with_options(FbankOptions::sherpa_compatible());
+    for (name, entry) in [("a", &reference.a), ("b", &reference.b)] {
+        let samples = read_wav_f32(&fixture_dir().join(format!("{name}.wav")));
+        let fbank = computer.compute(&samples);
+        let frames = fbank.len() / NUM_BINS;
+        assert_eq!(frames, entry.sherpa.frames, "{name}.wav sherpa 参数下帧数");
+        let first = max_abs_diff(&fbank[..NUM_BINS], &entry.sherpa.fbank_first);
+        let last = max_abs_diff(&fbank[(frames - 1) * NUM_BINS..], &entry.sherpa.fbank_last);
+        let mean: Vec<f32> = (0..NUM_BINS)
+            .map(|b| (0..frames).map(|t| fbank[t * NUM_BINS + b]).sum::<f32>() / frames as f32)
+            .collect();
+        let mean = max_abs_diff(&mean, &entry.sherpa.fbank_mean);
+        assert!(
+            first < FBANK_TOL && last < FBANK_TOL && mean < FBANK_TOL,
+            "{name}.wav sherpa fbank 误差 首帧 {first} 末帧 {last} 均值 {mean}（阈值 {FBANK_TOL}）"
+        );
+    }
+}
+
+/// snip_edges=false 的帧数是 (n + 80) / 160：1519 采样 9 帧、1520 采样 10 帧
+/// （kaldi-native-fbank 实测）。夹具长度都能被 160 整除，测不出取整错，所以单独钉边界。
+#[test]
+fn sherpa_profile_frame_count_boundary() {
+    let computer = FbankComputer::with_options(FbankOptions::sherpa_compatible());
+    assert_eq!(computer.num_frames(1519), 9);
+    assert_eq!(computer.num_frames(1520), 10);
+    assert_eq!(computer.compute(&vec![0.01; 1519]).len() / NUM_BINS, 9);
+    assert_eq!(computer.compute(&vec![0.01; 1520]).len() / NUM_BINS, MIN_FRAMES);
+}
+
 #[test]
 fn embedding_matches_reference() {
     let Ok(model_path) = std::env::var("AGENTEAR_VOICEPRINT_MODEL") else {
@@ -143,8 +198,16 @@ fn embedding_matches_reference() {
         let embedding = embedder.embed(&samples).expect("embed 失败");
         eprintln!(
             "{name}.wav（{} 帧）编译 + 推理耗时 {:?}",
-            entry.frames,
+            entry.sherpa.frames,
             started.elapsed()
+        );
+        // 承诺的是模型原始输出（不做 L2 归一化）：范数必须和参考值一致，而不是 1
+        let norm = embedding.iter().map(|x| x * x).sum::<f32>().sqrt();
+        eprintln!("{name}.wav embedding 范数 {norm:.5}，参考 {}", entry.embedding_norm);
+        assert!(
+            (norm - entry.embedding_norm).abs() < 0.01,
+            "{name}.wav embedding 范数 {norm} 与参考 {} 不符（被归一化了？）",
+            entry.embedding_norm
         );
         assert_eq!(embedding.len(), EMBED_DIM);
         let cos = cosine(&embedding, &entry.embedding);
@@ -159,13 +222,21 @@ fn embedding_matches_reference() {
     }
 
     let cos_ab = cosine(&embeddings[0], &embeddings[1]);
+    let diff = (cos_ab - reference.cos_a_b).abs();
     eprintln!(
-        "cos(a, b) = {cos_ab:.6}，参考值 {}（与 0.5654 相差 {:.6}，要求 < {COS_AB_TOL}）",
-        reference.cos_a_b,
-        (cos_ab - 0.5654).abs()
+        "cos(a, b) = {cos_ab:.6}，参考值 {}（相差 {diff:.6}，要求 < {COS_AB_TOL}）",
+        reference.cos_a_b
     );
-    assert!(
-        (cos_ab - 0.5654).abs() < COS_AB_TOL,
-        "cos(a, b) = {cos_ab} 与 0.5654 相差超过 {COS_AB_TOL}"
-    );
+    assert!(diff < COS_AB_TOL, "cos(a, b) = {cos_ab} 与参考 {} 相差超过 {COS_AB_TOL}", reference.cos_a_b);
+}
+
+#[test]
+fn cosine_rejects_wrong_dimension_and_non_finite() {
+    let mut a = vec![0.0f32; EMBED_DIM];
+    a[0] = 1.0;
+    assert_eq!(cosine(&a, &a), 1.0);
+    assert_eq!(cosine(&[1.0], &a), 0.0, "只比前缀会得到 1.0");
+    let mut nan = a.clone();
+    nan[5] = f32::NAN;
+    assert_eq!(cosine(&nan, &a), 0.0);
 }

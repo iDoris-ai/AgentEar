@@ -68,6 +68,11 @@ impl Embedder {
     /// 16 kHz 单声道 f32（[-1, 1]）→ 192 维声纹向量。
     /// 返回的是模型原始输出，**不做 L2 归一化**（比对时用 [`cosine`]）。
     pub fn embed(&self, samples: &[f32]) -> Result<Vec<f32>> {
+        // 一个 NaN 会污染整帧的去直流与所有频带，再被 max(EPSILON) 压成「静音」特征——
+        // 坏输入必须报错，不能悄悄变成一个看起来正常的向量
+        if let Some(i) = samples.iter().position(|x| !x.is_finite()) {
+            bail!("音频第 {i} 个采样不是有限数（NaN/Inf）");
+        }
         let fbank = self.fbank.compute(samples);
         let frames = fbank.len() / NUM_BINS;
         if frames < MIN_FRAMES {
@@ -103,8 +108,13 @@ impl Embedder {
     }
 }
 
-/// 两个向量的余弦相似度；长度不一致时按较短者算，任一为零向量返回 0.0。
+/// 两个声纹向量的余弦相似度。两边都必须正好 [`EMBED_DIM`] 维且全是有限数，
+/// 否则返回 0.0（= 判不像）：存坏的档案（比如只剩一维）不能因为只比前缀就得到 1.0。
+/// 任一为零向量也返回 0.0。
 pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != EMBED_DIM || b.len() != EMBED_DIM || !a.iter().chain(b).all(|x| x.is_finite()) {
+        return 0.0;
+    }
     let mut dot = 0.0f32;
     let mut norm_a = 0.0f32;
     let mut norm_b = 0.0f32;
