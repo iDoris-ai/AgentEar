@@ -59,3 +59,6 @@
 - [ ] FU-46 · C · src=PR#164 · 2026-12-16 · 崩溃恢复 transcribe_recovered 不看口令门，会把口令转写落盘
 - [ ] FU-47 · C · src=PR#164 · 2026-12-16 · 6 字以内含取消词的口令（如 no42）被判取消；设规则弹框里提示，或改词边界匹配
 - [ ] FU-48 · C · src=PR#164 · 2026-12-16 · begin() 里按下时拍口令门快照这一步没有测试守住（begin 要开真麦克风）
+- [ ] FU-49 · B · src=PR#166 · 2026-12-16 · melo::fetch_async 下载失败没有退避：上游资产变了（sha 不符）或网络持续失败时，每条播报都会重下 167 MB；用户取消也会被下一条播报撤销。加失败退避 + 记住用户取消
+- [ ] FU-50 · C · src=PR#166 · 2026-12-16 · Melo 失败回落 VoxCPM2 前先查停止；回落时保留 start_timeout 类原因；cancel 在最终 hash 期间生效；磁盘预检放到 .unpack 清理之后；tar 子进程登记进退出收尾
+- [ ] FU-51 · B · src=v0.31.0 发版 · 2026-12-16 · scripts/bundle.sh 的 Developer ID 分支不开 hardened runtime / 不加时间戳 / 不带麦克风 entitlement、不签 vendor/bin，公证必失败；现在发版靠手工重签，应收进脚本
