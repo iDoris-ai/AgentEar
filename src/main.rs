@@ -25,6 +25,7 @@ mod index;
 mod kb;
 mod label;
 mod launch_agent;
+mod melo;
 #[cfg(feature = "app-store")]
 mod mas;
 #[cfg(feature = "mas-probe")]
@@ -75,8 +76,8 @@ enum State {
 const KNOWN_FLAGS: &[&str] = &[
     "--a3-socket", "--a3-token-file", "--action", "--add-command", "--add-command-wav",
     "--agent24-pair", "--agent24-startup", "--ask", "--asr-backend", "--asr-bench", "--body",
-    "--classify", "--commands", "--confirm", "--cue", "--cue-wav", "--debug-keys", "--diagnose",
-    "--fetch-qwen3", "--fetch-thai", "--gap-ms", "--help", "--hold", "--host", "--json", "--lang",
+    "--briefing-say", "--classify", "--commands", "--confirm", "--cue", "--cue-wav", "--debug-keys",
+    "--diagnose", "--fetch-melo", "--fetch-qwen3", "--fetch-thai", "--gap-ms", "--help", "--hold", "--host", "--json", "--lang",
     "--last", "--mas-probe", "--mas-probe-run", "--match-command", "--name", "--no-auto-paste",
     "--no-stream", "--only", "--rate", "--reindex", "--repeat", "--replay-kb", "--reply",
     "--run-command", "--runs", "--say", "--search", "--talk-turn", "--text", "--timings", "--to",
@@ -94,6 +95,7 @@ const USAGE: &str = "用法: agentear [子命令]\n\
   --transcribe <wav>       离线转写（--lang th|auto）\n\
   --talk-turn <wav>        完整一轮对话（ASR -> LLM -> TTS）\n\
   --ask <文字> / --say <文字>   文字问答 / 只测 TTS\n\
+  --briefing-say <文字> [--lang zh|en|th]   按宿主播报同一个播放器合成并播放\n\
   --translate <文字> --to en|zh|th\n\
   --voiceprint-fetch       下载声纹模型\n\
   --voiceprint-enroll <a.wav> <b.wav> <c.wav>…   录入声纹（至少 3 段）\n\
@@ -105,6 +107,7 @@ const USAGE: &str = "用法: agentear [子命令]\n\
   --commands / --add-command / --match-command / --run-command   语音指令表\n\
   --timings                分段耗时统计\n\
   --fetch-thai / --fetch-qwen3 <0.6b|1.7b>  预下载模型\n\
+  --fetch-melo             下载播报引擎 MeloTTS 并合成一句冒烟（不播放）\n\
   --asr-bench <wav,...>    ASR 后端基准\n\
   --cue <name>             试听提示音\n\
   --debug-keys             打印修饰键事件\n";
@@ -1111,6 +1114,94 @@ fn main() -> Result<()> {
             voiceprint::embed::cosine(&a, &b)
         );
         return Ok(());
+    }
+
+    // `--fetch-melo`：下载安装播报引擎 MeloTTS，然后合成一句冒烟（**只合成，不播放**）。
+    if args.iter().any(|a| a == "--fetch-melo") {
+        if melo::installed() {
+            println!("✅ MeloTTS 已安装（{}）", melo::install_dir().map(|d| d.display().to_string()).unwrap_or_default());
+        } else {
+            println!(
+                "下载 MeloTTS（运行时 {:.0} MB + 模型 {:.0} MB）…",
+                melo::RUNTIME.bytes as f64 / 1e6,
+                melo::MODEL.bytes as f64 / 1e6
+            );
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let d2 = done.clone();
+            let progress = std::thread::spawn(move || {
+                while !d2.load(std::sync::atomic::Ordering::SeqCst) {
+                    if let Some((a, b)) = melo::progress_bytes() {
+                        if b > 0 {
+                            eprint!("\r  {:>5.1}%  {:.0} / {:.0} MB   ", a as f64 * 100.0 / b as f64, a as f64 / 1e6, b as f64 / 1e6);
+                        }
+                    } else if matches!(melo::state(), download::State::Verifying) {
+                        eprint!("\r  校验通过，解包中……                ");
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+            });
+            let t0 = Instant::now();
+            let r = melo::install_blocking();
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = progress.join();
+            eprintln!();
+            let dir = r?;
+            println!("✅ MeloTTS 已安装到 {}（{:.0}s）", dir.display(), t0.elapsed().as_secs_f64());
+        }
+        let tts = melo::MeloTts::installed().context("MeloTTS 安装后仍找不到关键文件")?;
+        let t0 = Instant::now();
+        let wav = talk::TtsEngine::synthesize(&tts, "你好，这是 AgentEar 的播报测试。Daily briefing is ready.", talk::TalkLang::Zh)?;
+        // 16-bit 单声道：时长 = 数据字节 / (采样率 × 2)
+        let rate = u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]).max(1);
+        println!(
+            "冒烟合成 {:.2}s，{} 字节，约 {:.2}s 音频（{rate} Hz）",
+            t0.elapsed().as_secs_f32(),
+            wav.len(),
+            (wav.len().saturating_sub(44)) as f64 / (rate as f64 * 2.0)
+        );
+        return Ok(());
+    }
+
+    // `--briefing-say <文字>`：走与宿主 speak **同一个**播放器（`host::default_player`），
+    // 按 `briefing_tts_engine` 选引擎，真合成、真播放。冒烟用。
+    if args.iter().any(|a| a == "--briefing-say") {
+        let text = args_after(&args, "--briefing-say")
+            .first()
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("--briefing-say 后面要跟一段文字"))?
+            .to_string();
+        let lang = match flag_value(&args, "--lang") {
+            Some(v) => talk::TalkLang::parse(v)?,
+            None => talk::TalkLang::Zh,
+        };
+        let cmd = host::SpeakCmd {
+            command_id: "cli-briefing-say".into(),
+            text: text.clone(),
+            lang: match lang {
+                talk::TalkLang::Zh => "zh-CN",
+                talk::TalkLang::En => "en-US",
+                talk::TalkLang::Th => "th-TH",
+            }
+            .into(),
+            voice: None,
+            style: None,
+            tone: None,
+            rate: None,
+        };
+        let route = host::briefing_route(cfg.briefing_tts_engine, melo::installed(), lang);
+        let t0 = Instant::now();
+        let outcome = host::default_player()(&cmd, &mut || {});
+        println!("播报（{route:?}）{outcome:?}，{:.2}s：{text}", t0.elapsed().as_secs_f32());
+        if route == host::BriefingRoute::VoxcpmFetchMelo {
+            // 播放器在后台开始了下载；命令行马上要退出，别留下孤儿 curl（.part 保留，下次续传）。
+            melo::cancel();
+            download::kill_curls();
+            println!("MeloTTS 还没装：这次用了 VoxCPM2。用 agentear --fetch-melo 安装");
+        }
+        return match outcome {
+            host::PlayOutcome::Failed(r) => Err(anyhow::anyhow!("播报失败：{r}")),
+            _ => Ok(()),
+        };
     }
 
     if args.iter().any(|a| a == "--say") {
@@ -4164,6 +4255,8 @@ const TEXT_ONLY_SUBCOMMANDS: &[&str] = &[
     "--run-command",
     "--say",
     "--ask",
+    "--briefing-say",
+    "--fetch-melo",
     "--translate",
     "--cue",
     "--cue-wav",

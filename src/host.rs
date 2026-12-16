@@ -2024,45 +2024,161 @@ pub fn center() -> &'static Mutex<CommandCenter> {
 /// 第二个参数在**真正开始播放**时调一次。合成失败或边车拉不起来时不要调。
 pub type Player = Arc<dyn Fn(&SpeakCmd, &mut dyn FnMut()) -> PlayOutcome + Send + Sync>;
 
-/// 默认播放器：TTS 没在跑就按对话模式那套逻辑拉起来，再合成，
-/// 走 `talk::play_blocking_at`（可被按键掐断）。`tone` 有值时盖过配置里的语气，
-/// 只改这一次合成用的配置副本；`rate` 传给播放，缺省 1.0。
+/// 宿主播报这一次走哪条路。由 [`briefing_route`] 决定（纯函数，真值表测试）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BriefingRoute {
+    /// MeloTTS（已装好）。忽略 voice / style / tone，rate 照旧给播放。
+    Melo,
+    /// 配置要 MeloTTS 但还没装：后台触发一次下载，这一次退回 VoxCPM2。
+    VoxcpmFetchMelo,
+    /// 现有 VoxCPM2 路径（配置选了它，或泰语）。
+    Voxcpm,
+}
+
+/// 宿主播报选引擎：
+/// - 泰语一律 VoxCPM2（MeloTTS 只有中英）；
+/// - 配置 `voxcpm2` → VoxCPM2；
+/// - 配置 `melo` 且已装 → MeloTTS；没装 → 后台下载 + 这一次 VoxCPM2。
+pub fn briefing_route(
+    engine: crate::config::BriefingEngine,
+    melo_installed: bool,
+    lang: TalkLang,
+) -> BriefingRoute {
+    use crate::config::BriefingEngine as E;
+    match (lang, engine, melo_installed) {
+        (TalkLang::Th, _, _) => BriefingRoute::Voxcpm,
+        (_, E::VoxCpm2, _) => BriefingRoute::Voxcpm,
+        (_, E::Melo, true) => BriefingRoute::Melo,
+        (_, E::Melo, false) => BriefingRoute::VoxcpmFetchMelo,
+    }
+}
+
+fn speak_lang(s: &SpeakCmd) -> TalkLang {
+    match s.lang.as_str() {
+        "en-US" => TalkLang::En,
+        "th-TH" => TalkLang::Th,
+        _ => TalkLang::Zh,
+    }
+}
+
+/// 默认播放器：按 [`briefing_route`] 选 MeloTTS 或现有 VoxCPM2 路径。
+/// 所有宿主 `speak` 都按播报设置（`briefing_tts_engine`）选引擎——契约里没有区分字段。
 pub fn default_player() -> Player {
     Arc::new(|s: &SpeakCmd, on_begin: &mut dyn FnMut()| {
-        let mut cfg = crate::config::get();
-        if let Some(v) = &s.voice {
-            cfg.tts_voice = Some(v.clone());
+        let cfg = crate::config::get();
+        match briefing_route(cfg.briefing_tts_engine, crate::melo::installed(), speak_lang(s)) {
+            BriefingRoute::Melo => {
+                if let Some(melo) = crate::melo::MeloTts::installed() {
+                    return play_melo(s, melo, on_begin);
+                }
+                // installed() 与这里之间被删了：照现有路径走
+                log::warn!("宿主播报：MeloTTS 刚才还在、现在找不到了，这一次用 VoxCPM2");
+            }
+            BriefingRoute::VoxcpmFetchMelo => {
+                log::info!("宿主播报：播报引擎设为 MeloTTS 但还没装，后台开始下载，这一次用 VoxCPM2");
+                crate::melo::fetch_async();
+            }
+            BriefingRoute::Voxcpm => {}
         }
-        if let Some(st) = &s.style {
-            cfg.tts_style = st.clone();
-        }
-        if let Some(tone) = &s.tone {
-            cfg.tts_tone = tone.clone();
-        }
-        let rate = s.rate.unwrap_or(1.0);
-        let lang = match s.lang.as_str() {
-            "en-US" => TalkLang::En,
-            "th-TH" => TalkLang::Th,
-            _ => TalkLang::Zh,
-        };
-        // 开始等边车之前记下停止计数：等待 / 合成期间收到停止，醒来后不再开播。
-        let epoch = talk::stop_epoch();
-        if let Err(boot) = talk::ensure_tts(&cfg) {
-            log::warn!("宿主播报：TTS 边车没有拉起来（{}）", boot.reason());
-            return PlayOutcome::Failed(boot.reason());
-        }
-        let engines = talk::Engines::from_config(&cfg);
-        let before = talk::interrupts();
-        match talk::speak_then_at(&engines, &s.text, lang, &|| talk::stop_epoch() != epoch, on_begin, rate)
-        {
-            Ok(_) if talk::interrupts() != before => PlayOutcome::Interrupted,
-            Ok(_) => PlayOutcome::Completed,
+        play_voxcpm(s, on_begin)
+    })
+}
+
+/// MeloTTS 合成失败时（例如二进制被系统拦住）退回现有 VoxCPM2 路径：先拉起边车再合成。
+/// voice / style / tone 只在这条退路上生效。
+/// 合成期间收到停止（`stop_epoch` 变了）就掐掉 sherpa、**不退回**，这一条按 Interrupted 报。
+struct MeloOrVoxcpm {
+    melo: crate::melo::MeloTts,
+    vox_cfg: crate::config::Config,
+    epoch: u64,
+}
+
+impl TtsEngine for MeloOrVoxcpm {
+    fn name(&self) -> &'static str {
+        "melo"
+    }
+
+    fn synthesize(&self, text: &str, lang: TalkLang) -> Result<Vec<u8>> {
+        match self.melo.synthesize_until(text, lang, &|| talk::stop_epoch() != self.epoch) {
+            Ok(wav) => Ok(wav),
+            Err(e) if e.is::<crate::melo::Stopped>() => Err(e),
             Err(e) => {
-                log::warn!("宿主播报合成/播放失败：{e:#}");
-                PlayOutcome::Failed("tts_unavailable")
+                log::warn!("宿主播报：MeloTTS 合成失败（{e:#}），这一次退回 VoxCPM2");
+                talk::ensure_tts(&self.vox_cfg)
+                    .map_err(|boot| anyhow::anyhow!("TTS 边车没有拉起来（{}）", boot.reason()))?;
+                talk::Engines::from_config(&self.vox_cfg).tts.synthesize(text, lang)
             }
         }
-    })
+    }
+}
+
+fn play_melo(s: &SpeakCmd, melo: crate::melo::MeloTts, on_begin: &mut dyn FnMut()) -> PlayOutcome {
+    let vox_cfg = voxcpm_cfg(s);
+    let rate = s.rate.unwrap_or(1.0);
+    let lang = speak_lang(s);
+    let epoch = talk::stop_epoch();
+    let mut engines = talk::Engines::from_config(&vox_cfg);
+    engines.tts = Arc::new(MeloOrVoxcpm { melo, vox_cfg, epoch });
+    let before = talk::interrupts();
+    let r = talk::speak_then_at(&engines, &s.text, lang, &|| talk::stop_epoch() != epoch, on_begin, rate);
+    if let Err(e) = &r {
+        if !e.is::<crate::melo::Stopped>() {
+            log::warn!("宿主播报（MeloTTS）合成/播放失败：{e:#}");
+        }
+    }
+    melo_outcome(&r, talk::stop_epoch() != epoch, talk::interrupts() != before)
+}
+
+/// MeloTTS 这一条的结果怎么报给宿主（纯函数）。合成或播放期间收到停止 / 被按键打断
+/// → Interrupted（含合成被掐掉返回的 [`crate::melo::Stopped`]，以及合成完发现已停止、没开播的情形）；
+/// 否则成功 = Completed、失败 = Failed。
+fn melo_outcome(r: &Result<Duration>, stopped: bool, interrupted: bool) -> PlayOutcome {
+    let killed = r.as_ref().err().is_some_and(|e| e.is::<crate::melo::Stopped>());
+    match r {
+        _ if stopped || interrupted || killed => PlayOutcome::Interrupted,
+        Ok(_) => PlayOutcome::Completed,
+        Err(_) => PlayOutcome::Failed("tts_unavailable"),
+    }
+}
+
+/// 这一条 speak 用的 VoxCPM2 配置：`voice` / `style` / `tone` 有值时盖过配置，只改副本。
+fn voxcpm_cfg(s: &SpeakCmd) -> crate::config::Config {
+    let mut cfg = crate::config::get();
+    if let Some(v) = &s.voice {
+        cfg.tts_voice = Some(v.clone());
+    }
+    if let Some(st) = &s.style {
+        cfg.tts_style = st.clone();
+    }
+    if let Some(tone) = &s.tone {
+        cfg.tts_tone = tone.clone();
+    }
+    cfg
+}
+
+/// 现有 VoxCPM2 路径：TTS 没在跑就按对话模式那套逻辑拉起来，再合成，
+/// 走 `talk::play_blocking_at`（可被按键掐断）。`tone` 有值时盖过配置里的语气，
+/// 只改这一次合成用的配置副本；`rate` 传给播放，缺省 1.0。
+fn play_voxcpm(s: &SpeakCmd, on_begin: &mut dyn FnMut()) -> PlayOutcome {
+    let cfg = voxcpm_cfg(s);
+    let rate = s.rate.unwrap_or(1.0);
+    let lang = speak_lang(s);
+    // 开始等边车之前记下停止计数：等待 / 合成期间收到停止，醒来后不再开播。
+    let epoch = talk::stop_epoch();
+    if let Err(boot) = talk::ensure_tts(&cfg) {
+        log::warn!("宿主播报：TTS 边车没有拉起来（{}）", boot.reason());
+        return PlayOutcome::Failed(boot.reason());
+    }
+    let engines = talk::Engines::from_config(&cfg);
+    let before = talk::interrupts();
+    match talk::speak_then_at(&engines, &s.text, lang, &|| talk::stop_epoch() != epoch, on_begin, rate) {
+        Ok(_) if talk::interrupts() != before => PlayOutcome::Interrupted,
+        Ok(_) => PlayOutcome::Completed,
+        Err(e) => {
+            log::warn!("宿主播报合成/播放失败：{e:#}");
+            PlayOutcome::Failed("tts_unavailable")
+        }
+    }
 }
 
 /// 执行一批 [`Effect`]：发事件、掐声音；`Play` 在后台线程里放，放完回到

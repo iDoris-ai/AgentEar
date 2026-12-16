@@ -157,6 +157,12 @@ pub enum Key {
     VpConfirmToggle,
     /// 子菜单「删除声纹」。
     VpDelete,
+    /// 设置窗口「播报声音」那一行的标签（Agent24 发来的每日简报/提醒用哪个 TTS）。
+    BriefingVoiceSection,
+    /// 「播报声音」下拉框：MeloTTS 女声（默认，轻量，约 200 MB 按需下载）。
+    BriefingVoiceMelo,
+    /// 「播报声音」下拉框：VoxCPM2（即现有对话 TTS，音色更好、可选方言）。
+    BriefingVoiceVoxCpm2,
 }
 
 /// 设置窗口里 Agent24 连接状态那一行（T6.1.2）。每个状态都要说清**下一步该做什么**。
@@ -398,6 +404,19 @@ pub fn t(lang: Lang, key: Key) -> &'static str {
             "ยืนยันการกระทำที่ส่งออกด้วยเสียง",
         ),
         K::VpDelete => pick(lang, "Delete Voiceprint", "删除声纹", "ลบลายเสียง"),
+        K::BriefingVoiceSection => pick(lang, "Briefing Voice", "播报声音", "เสียงสรุปข่าว"),
+        K::BriefingVoiceMelo => pick(
+            lang,
+            "MeloTTS female (default, lightweight)",
+            "MeloTTS 女声（默认，轻量）",
+            "MeloTTS เสียงผู้หญิง (ค่าเริ่มต้น เบา)",
+        ),
+        K::BriefingVoiceVoxCpm2 => pick(
+            lang,
+            "VoxCPM2 (better voice, dialects)",
+            "VoxCPM2（音色更好，可选方言）",
+            "VoxCPM2 (เสียงดีกว่า เลือกสำเนียงได้)",
+        ),
     }
 }
 
@@ -556,6 +575,41 @@ pub fn qwen3_button(lang: Lang, state: crate::download::State) -> Option<&'stati
     }
 }
 
+/// 设置窗口「播报声音」那一行的状态文字：MeloTTS 未下载 / 下载中 x% / 已安装。
+///
+/// 和 `qwen3_status` 同一个道理：状态要写进一行让用户不用去别处找进度；
+/// 「下载中」必须带百分比，「验证中」和「下载中」分开说（100% 之后还要加载一次）。
+pub fn briefing_melo_status(lang: Lang, state: crate::download::State) -> String {
+    use crate::download::State as S;
+    match state {
+        S::Ready => match lang {
+            Lang::En => "MeloTTS — installed".to_string(),
+            Lang::Zh => "MeloTTS —— 已安装".to_string(),
+            Lang::Th => "MeloTTS — ติดตั้งแล้ว".to_string(),
+        },
+        S::Absent => match lang {
+            Lang::En => "MeloTTS — not downloaded".to_string(),
+            Lang::Zh => "MeloTTS —— 未下载".to_string(),
+            Lang::Th => "MeloTTS — ยังไม่ได้ดาวน์โหลด".to_string(),
+        },
+        S::Downloading(pct) => match lang {
+            Lang::En => format!("MeloTTS — downloading {pct}%"),
+            Lang::Zh => format!("MeloTTS —— 下载中 {pct}%"),
+            Lang::Th => format!("MeloTTS — กำลังดาวน์โหลด {pct}%"),
+        },
+        S::Verifying => match lang {
+            Lang::En => "MeloTTS — verifying…".to_string(),
+            Lang::Zh => "MeloTTS —— 校验中……".to_string(),
+            Lang::Th => "MeloTTS — กำลังตรวจสอบ…".to_string(),
+        },
+        S::Failed(f) => match lang {
+            Lang::En => format!("MeloTTS — failed ({}), see log", fail_reason(lang, f)),
+            Lang::Zh => format!("MeloTTS —— 失败（{}），详情看日志", fail_reason(lang, f)),
+            Lang::Th => format!("MeloTTS — ล้มเหลว ({})", fail_reason(lang, f)),
+        },
+    }
+}
+
 fn fail_reason(lang: Lang, f: crate::download::Fail) -> &'static str {
     use crate::download::Fail as F;
     match f {
@@ -572,7 +626,7 @@ fn fail_reason(lang: Lang, f: crate::download::Fail) -> &'static str {
 mod tests {
     use super::*;
 
-    const ALL_KEYS: [Key; 54] = [
+    const ALL_KEYS: [Key; 57] = [
         Key::TranslateSection,
         Key::TranslateOff,
         Key::TranslateEn,
@@ -627,6 +681,9 @@ mod tests {
         Key::VpSetRule,
         Key::VpConfirmToggle,
         Key::VpDelete,
+        Key::BriefingVoiceSection,
+        Key::BriefingVoiceMelo,
+        Key::BriefingVoiceVoxCpm2,
     ];
 
     /// 每个状态、每种语言都有字，且按钮文字和状态对得上
@@ -737,6 +794,38 @@ mod tests {
                 "{lang:?} 丢了百分比"
             );
         }
+    }
+
+    /// 「播报声音」状态行：三种要求的状态（未下载 / 下载中 x% / 已安装）每种语言都得有，
+    /// 且下载中必须带上百分比。
+    #[test]
+    fn briefing_melo_status_covers_every_state() {
+        use crate::download::{Fail, State};
+        let states = [
+            State::Absent,
+            State::Downloading(42),
+            State::Verifying,
+            State::Ready,
+            State::Failed(Fail::Network),
+            State::Failed(Fail::Cancelled),
+        ];
+        for lang in Lang::ALL {
+            for st in states {
+                let s = briefing_melo_status(lang, st);
+                assert!(s.contains("MeloTTS"), "{lang:?}/{st:?} 丢了引擎名: {s:?}");
+                assert!(!s.is_empty());
+            }
+            assert!(
+                briefing_melo_status(lang, State::Downloading(42)).contains("42"),
+                "{lang:?} 丢了百分比"
+            );
+        }
+        assert!(briefing_melo_status(Lang::Zh, State::Absent).contains("未下载"));
+        assert!(briefing_melo_status(Lang::Zh, State::Downloading(7)).contains("下载中 7%"));
+        assert!(briefing_melo_status(Lang::Zh, State::Ready).contains("已安装"));
+        assert!(briefing_melo_status(Lang::En, State::Absent).contains("not downloaded"));
+        assert!(briefing_melo_status(Lang::En, State::Downloading(7)).contains("downloading 7%"));
+        assert!(briefing_melo_status(Lang::En, State::Ready).contains("installed"));
     }
 
     /// 设置里要写明默认是 5 分钟。10 分钟和 15 分钟不能也标成默认。

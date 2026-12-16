@@ -134,6 +134,31 @@ impl InputTranslate {
     }
 }
 
+/// 宿主播报（Agent24 经附着协议发来的 `speak`：每日简报、提醒）用哪个 TTS 引擎。
+///
+/// jason 拍板：**默认 MeloTTS 女声**（轻量，`melo.rs`），可选 VoxCPM2（现有 HTTP 边车，
+/// 音色更好、能选方言）。对话模式、`--say`/`--ask` 不看这一项。
+/// 缺键 = `melo`；不认识的值 = `melo` 并 warn。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BriefingEngine {
+    #[default]
+    Melo,
+    #[serde(rename = "voxcpm2")]
+    VoxCpm2,
+}
+
+fn lenient_briefing_tts_engine<'de, D: Deserializer<'de>>(d: D) -> Result<BriefingEngine, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    match serde_json::from_value(v.clone()) {
+        Ok(e) => Ok(e),
+        Err(_) => {
+            log::warn!("配置 briefing_tts_engine 的值 {v} 不认识（可选 melo / voxcpm2），按 melo 处理");
+            Ok(BriefingEngine::default())
+        }
+    }
+}
+
 /// 保留天数的默认值。`Default::default()` 给 0（= 永不清理），
 /// 不是我们要的，所以单列一个。
 fn default_retention_days() -> u32 {
@@ -528,6 +553,10 @@ pub struct Config {
     /// 防重放窗口（天）。同一句（归一化后）在这个窗口内用过就拒。默认 30。
     #[serde(deserialize_with = "lenient_voiceprint_replay_days")]
     pub voiceprint_replay_days: u32,
+
+    /// 宿主播报用哪个 TTS 引擎（见 [`BriefingEngine`]）。**默认 `melo`**。
+    #[serde(deserialize_with = "lenient_briefing_tts_engine")]
+    pub briefing_tts_engine: BriefingEngine,
 }
 
 fn default_talk_timeout_secs() -> u64 {
@@ -768,6 +797,7 @@ impl Default for Config {
             voiceprint_threshold: default_voiceprint_threshold(),
             voiceprint_confirm: false,
             voiceprint_replay_days: default_voiceprint_replay_days(),
+            briefing_tts_engine: BriefingEngine::default(),
         }
     }
 }
@@ -1309,6 +1339,34 @@ mod tests {
         ] {
             let c: Config = serde_json::from_str(&format!(r#"{{"voiceprint_replay_days": {raw}}}"#)).unwrap();
             assert_eq!(c.voiceprint_replay_days, want, "输入 {raw} 应得到 {want}");
+        }
+    }
+
+    /// 播报引擎：缺键 = melo，未知值 / 类型不对 = melo，两个合法值往返不变，坏值不连累别的字段。
+    #[test]
+    fn briefing_tts_engine_defaults_to_melo_and_is_lenient() {
+        assert_eq!(Config::default().briefing_tts_engine, BriefingEngine::Melo);
+        let c: Config = serde_json::from_str(r#"{"retention_days": 7}"#).unwrap();
+        assert_eq!(c.briefing_tts_engine, BriefingEngine::Melo, "缺键 = melo");
+        for (raw, want) in [
+            (r#""melo""#, BriefingEngine::Melo),
+            (r#""voxcpm2""#, BriefingEngine::VoxCpm2),
+            (r#""VoxCPM2""#, BriefingEngine::Melo),
+            (r#""piper""#, BriefingEngine::Melo),
+            ("3", BriefingEngine::Melo),
+            ("null", BriefingEngine::Melo),
+        ] {
+            let c: Config =
+                serde_json::from_str(&format!(r#"{{"briefing_tts_engine": {raw}, "retention_days": 7}}"#)).unwrap();
+            assert_eq!(c.briefing_tts_engine, want, "输入 {raw}");
+            assert_eq!(c.retention_days, 7, "坏值不连累别的字段");
+        }
+        for (e, name) in [(BriefingEngine::Melo, "melo"), (BriefingEngine::VoxCpm2, "voxcpm2")] {
+            let c = Config { briefing_tts_engine: e, ..Default::default() };
+            let s = serde_json::to_string(&c).unwrap();
+            assert!(s.contains(&format!(r#""briefing_tts_engine":"{name}""#)), "{s}");
+            let back: Config = serde_json::from_str(&s).unwrap();
+            assert_eq!(back.briefing_tts_engine, e);
         }
     }
 

@@ -387,6 +387,17 @@ M1 完成；**知识库投递 + 全文检索默认开（v0.4.2）**；M2 理解�
   端口 8794）、`scripts/serve-tts.sh`（用带 mlx-audio 的 venv 起 `server.py`）、
   `scripts/talk-e2e.sh`（端到端验收）。
 
+### 播报 TTS：默认 MeloTTS、可选 VoxCPM2（jason 2026-12-16 拍板）
+
+- **只管宿主（Agent24）发来的 `speak`**（每日简报、提醒）。对话模式的回答、`--say` / `--ask` 仍走原来的 TTS 配置，**不变**。speak 契约不变（没加字段、没升 manifest）。
+- 配置 `briefing_tts_engine`：`melo`（默认，缺键 / 未知值都按 melo）/ `voxcpm2`。入口：设置窗口「播报声音」下拉 + 状态行。
+- **MeloTTS**：sherpa-onnx v2.0.4 命令行 + `vits-melo-tts-zh_en`（MIT，单一女声，中英混读），**按需下载、不随包**，约 223 MB，钉 sha256（`src/melo.rs`）。合成跑在与 qwen3 同一个禁出站 TCP 的沙箱里。实测（单次、机器负载高时会变慢）：加载约 1.4 s、RTF 约 0.23、峰值约 0.5 GB。
+  - ⚠️ 上游包里的 `model.int8.onnx` 是坏的（133 字节），用 `model.onnx`。
+  - ⚠️ 文本以 `--` 开头会被当成参数，文本一律放在 `--` 之后。
+- **退回规则**（`host::briefing_route`，真值表测试）：配置 melo 且已装 → MeloTTS；melo 没装 → 后台下载、这一次走 VoxCPM2；MeloTTS 合成失败 → 这一条退回 VoxCPM2；泰语一律 VoxCPM2。voice/style/tone 只对 VoxCPM2 有效，rate 两者都生效。
+- CLI：`--fetch-melo`（下载安装 + 合成一句冒烟，不播放）、`--briefing-say <文字>`（走与宿主 speak 同一个播放器，会出声）。
+- 选型过程：2026-12-16 用同一份简报稿横比 VoxCPM2 / Qwen3-TTS / Kokoro-82M / MeloTTS，jason 人耳选定。Qwen3-TTS「真难听」且官方 CLI 峰值 9.8 GB，Kokoro 不要。
+
 ### ⚠️ 音色「像机器人」的真凶（v0.15.0 修，2026-09-15）
 
 **跟参考音频的质量、`instruct`、量化档都无关** —— 是边车把参考音频喂错了采样率：
