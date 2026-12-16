@@ -391,11 +391,19 @@ fn title(lang: Lang) -> String {
     // **声纹意图标记**：录入 / 验证一次进行中加 🔐，完成或作废后去掉
     // （`voiceprint::session` 在意图状态变化时调 `set_vp_intent`）。
     // 放在最后：它有 5 分钟时限，和待确认一样是「有事在等你」的标志。
-    if VP_INTENT.load(Ordering::Relaxed) {
+    // 口令确认开着时，待确认窗口内也一直显示 🔐（#164 评审 N7）：这段时间说的任何话
+    // 都会被当口令截下、不上屏，界面上必须看得出来。
+    let pending_now = crate::has_pending() || crate::host::has_awaiting();
+    if vp_marker(VP_INTENT.load(Ordering::Relaxed), cfg_now.voiceprint_confirm, pending_now) {
         format!("{}🔐", pending_marked(base))
     } else {
         pending_marked(base)
     }
+}
+
+/// 菜单栏要不要挂 🔐：有声纹意图，或「口令确认开着 + 有待确认」。
+fn vp_marker(intent_active: bool, confirm_on: bool, pending: bool) -> bool {
+    intent_active || (confirm_on && pending)
 }
 
 /// 待确认标记（❓）拼到标题尾巴上。
@@ -1094,7 +1102,9 @@ fn voiceprint_set_rule() {
 /// 点「删除声纹」：删档案，同时把口令确认开关关掉（没档案了开关没意义）。
 fn voiceprint_delete() {
     let root = store_root();
-    match crate::voiceprint::profile::delete(&root) {
+    // 删档案与「作废所有录入 / 验证意图」在同一把锁里做（grok 复核 #164）：
+    // 已经取走样本、正在算向量的那次录入也作废，不会在删除之后把档案写回去。
+    match crate::voiceprint::session::cancel_and(|| crate::voiceprint::profile::delete(&root)) {
         Ok(true) => log::info!("声纹档案已删除"),
         Ok(false) => log::info!("本来就没有声纹档案"),
         Err(e) => {
@@ -2560,6 +2570,15 @@ fn settings_row_count() -> usize {
 mod tests {
     use super::*;
     use crate::config::TalkMode;
+
+    /// #164 评审 N7：口令确认开着时，整个待确认窗口都挂 🔐。
+    #[test]
+    fn vp_marker_covers_the_whole_pending_window_when_confirm_is_on() {
+        assert!(vp_marker(true, false, false), "有意图就挂");
+        assert!(vp_marker(false, true, true), "开关开 + 有待确认：挂");
+        assert!(!vp_marker(false, true, false), "开关开但没待确认：不挂");
+        assert!(!vp_marker(false, false, true), "开关关：待确认只是 ❓，不挂 🔐");
+    }
 
     #[test]
     fn settings_columns_are_half_width_and_do_not_overlap() {
