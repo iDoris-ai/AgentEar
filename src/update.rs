@@ -322,17 +322,21 @@ pub fn is_launchd_instance(print_output: Option<&str>, my_pid: i32) -> bool {
     print_output.and_then(launchd_pid) == Some(my_pid)
 }
 
-/// `codesign -dv` 的输出（stderr）里 TeamIdentifier 必须正好是 `want`。
-pub fn check_team_id(codesign_dv: &str, want: &str) -> Result<(), String> {
-    let got = codesign_dv
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("TeamIdentifier="))
-        .map(str::trim);
-    match got {
-        Some(t) if t == want => Ok(()),
-        Some(t) => Err(format!("TeamIdentifier 是 {t}，不是 {want}")),
-        None => Err("codesign -dv 里没有 TeamIdentifier（未签名或 ad-hoc 签名）".into()),
-    }
+/// 结构化签名要求：Apple 根证书链下、叶证书 OU 是 `team` 的 Developer ID 签名。
+/// 交给 `codesign --verify --strict -R=<要求>`，按退出码判定，不解析诊断文本。
+pub fn team_requirement(team: &str) -> String {
+    format!("=anchor apple generic and certificate leaf[subject.OU] = \"{team}\"")
+}
+
+fn verify_team(p: &Path) -> Result<(), String> {
+    run_capture(
+        Command::new("/usr/bin/codesign")
+            .args(["--verify", "--strict"])
+            .arg(format!("-R{}", team_requirement(TEAM_ID)))
+            .arg(p),
+    )
+    .map(|_| ())
+    .map_err(|e| format!("签名不是 Team {TEAM_ID}: {e}"))
 }
 
 /// `spctl -a -vv` 的输出：必须 accepted 且 source=Notarized Developer ID。
@@ -541,7 +545,7 @@ pub fn start_daemon() {
     if let Some(app) = app.clone() {
         std::thread::spawn(move || {
             CURRENT_TEAM.store(
-                match codesign_dv(&app).and_then(|dv| check_team_id(&dv, TEAM_ID)) {
+                match verify_team(&app) {
                     Ok(()) => 1,
                     Err(e) => {
                         log::warn!(
@@ -711,12 +715,12 @@ pub fn executables_to_check(app: &Path) -> Result<Vec<PathBuf>, String> {
 fn verify_trust(new_app: &Path, current_app: &Path, tag_version: &str) -> Step<()> {
     run_capture(Command::new("/usr/bin/codesign").args(["--verify", "--strict"]).arg(new_app))
         .map_err(|e| (FailReason::Signature, format!("codesign --verify --strict 不过: {e}")))?;
+    verify_team(new_app).map_err(|e| (FailReason::TeamId, format!("AgentEar.app: {e}")))?;
     for exe in executables_to_check(new_app).map_err(|e| (FailReason::BadArchive, e))? {
         let name = exe.strip_prefix(new_app).unwrap_or(&exe).display().to_string();
         run_capture(Command::new("/usr/bin/codesign").args(["--verify", "--strict"]).arg(&exe))
             .map_err(|e| (FailReason::Signature, format!("{name} 验签不过: {e}")))?;
-        let dv = codesign_dv(&exe).map_err(|e| (FailReason::Signature, format!("{name}: {e}")))?;
-        check_team_id(&dv, TEAM_ID).map_err(|e| (FailReason::TeamId, format!("{name}: {e}")))?;
+        verify_team(&exe).map_err(|e| (FailReason::TeamId, format!("{name}: {e}")))?;
     }
     let new_id = plist_value(new_app, "CFBundleIdentifier").map_err(|e| (FailReason::BundleId, e))?;
     let cur_id = plist_value(current_app, "CFBundleIdentifier").map_err(|e| (FailReason::BundleId, e))?;
@@ -729,10 +733,6 @@ fn verify_trust(new_app: &Path, current_app: &Path, tag_version: &str) -> Step<(
         .map_err(|e| (FailReason::Notarization, format!("spctl 不接受（或离线评估不了）: {e}")))?;
     check_spctl(&sp).map_err(|e| (FailReason::Notarization, e))?;
     Ok(())
-}
-
-fn codesign_dv(p: &Path) -> Result<String, String> {
-    run_capture(Command::new("/usr/bin/codesign").arg("-dv").arg(p)).map_err(|e| format!("codesign -dv 失败: {e}"))
 }
 
 fn plist_value(app: &Path, key: &str) -> Result<String, String> {
@@ -826,6 +826,9 @@ pub fn spawn_swap(
 /// 交棒：停录音 → 起换包脚本 → 和菜单「退出」同一套收尾 → exit(0)。只有失败才返回。
 fn hand_over(app: &Path, new_app: &Path, work: &Path) -> Step<()> {
     let old = app.parent().ok_or((FailReason::Io, "当前 .app 没有父目录".into()))?.join(OLD_NAME);
+    if app == old {
+        return Err((FailReason::Replace, format!("当前就是从 {OLD_NAME} 启动的，不能拿它当旧包删")));
+    }
     wait_until_idle();
     let me = std::process::id();
     let managed = is_launchd_instance(launchctl_print().as_deref(), me as i32);
@@ -1124,14 +1127,21 @@ mod tests {
     }
 
     #[test]
-    fn team_id_must_match_exactly() {
-        let ok = "Executable=/x/AgentEar.app/Contents/MacOS/AgentEar\nIdentifier=ai.idoris.agentear\n\
-                  Authority=Developer ID Application: X (HYAP444FN9)\nTeamIdentifier=HYAP444FN9\n";
-        assert!(check_team_id(ok, TEAM_ID).is_ok());
-        assert!(check_team_id(&ok.replace("TeamIdentifier=HYAP444FN9", "TeamIdentifier=ABCDE12345"), TEAM_ID).is_err());
-        assert!(check_team_id(&ok.replace("TeamIdentifier=HYAP444FN9", "TeamIdentifier=not set"), TEAM_ID).is_err());
-        assert!(check_team_id("Signature=adhoc\n", TEAM_ID).is_err());
-        assert!(check_team_id(&ok.replace("HYAP444FN9\n", "HYAP444FN9X\n"), TEAM_ID).is_err(), "前缀相同也不行");
+    fn trust_uses_a_structured_requirement_on_the_team_ou() {
+        assert_eq!(
+            team_requirement("HYAP444FN9"),
+            "=anchor apple generic and certificate leaf[subject.OU] = \"HYAP444FN9\""
+        );
+        // 信任靠 codesign 按要求验签、看退出码，不解析 `codesign -dv` 的文本
+        // （#170 评审：Executable= / Identifier= 里带换行能伪造一行 TeamIdentifier=）。
+        // ad-hoc 签名的副本必须被拒；本地跑 codesign，不联网。
+        let d = tmp("team-req");
+        let exe = d.join("x\nTeamIdentifier=HYAP444FN9");
+        std::fs::copy("/bin/echo", &exe).unwrap();
+        let signed = Command::new("/usr/bin/codesign").args(["-f", "-s", "-"]).arg(&exe).output().unwrap();
+        assert!(signed.status.success(), "ad-hoc 签名失败");
+        assert!(verify_team(&exe).is_err(), "ad-hoc 签名（文件名里伪造 TeamIdentifier）必须被拒");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
