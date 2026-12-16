@@ -67,3 +67,4 @@
 - [ ] FU-54 · B · src=#168 评审 · 2026-12-16 · 输入流卡住时端点器与时长都按样本数计、8 s 上限到不了——加按 started 的墙钟上限
 - [ ] FU-55 · B · src=#168 评审 · 2026-12-16 · 宿主 Play 在自动录音期间仍会放；请求过期但 verify-once 意图仍在时下一次人工录音被当验证；噪声短脉冲凑够 1.5 s 登记下限；ManualToggle 落在吞键窗口被吞；手动接管让重录计数归零
 - [ ] FU-56 · C · src=#168 评审 · 2026-12-16 · `derived/.auto-trim` 临时 wav 在 SIGKILL 后残留（启动时清）；C2 测试无真并发
+- [ ] FU-57 · B · src=#170 评审 · 2026-12-16 · 自更新接线缺测试（verify_trust 里两处 verify_team、`app == old` 守卫、启动自检恒 Ok 四个变异存活）；`team_requirement` 补 Developer ID 证书扩展字段让注释成真；外层 bundle 验两次可删一次；模块文档第 40 行与 PR 描述的旧测试名过时
