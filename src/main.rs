@@ -64,6 +64,9 @@ enum State {
         /// 都不该改变**这一段**音频的去向。不快照的话，`finish` 是在
         /// 录音结束后才读配置的，那时读到的已经是新值了。
         asr_lang: asr::AsrLang,
+        /// 按下录音键那一刻的口令门快照（grok 复核 #164 High）：松键时与它取并集，
+        /// 录音中待确认过期 / 附着 Agent24 作废了本地待确认，这一轮照样截下。
+        gate_at_press: voiceprint::session::GateSnapshot,
     },
 }
 
@@ -1408,7 +1411,7 @@ fn main() -> Result<()> {
     let store = store::Store::open(&data_root)?;
     log::info!("数据目录: {}", store.root().display());
     tray::set_data_root(data_root.clone());
-    log::debug!("配置: {cfg:?}");
+    log::debug!("配置: {:?}", config_for_log(&cfg));
 
     // 启动时清一次过期 raw。之后由工作线程每 6 小时再查一次——守护进程
     // 一开就是几周，只在启动时清等于对常开的机器不生效。
@@ -1597,6 +1600,15 @@ fn main() -> Result<()> {
     tray::run(mtm)
 }
 
+/// 启动日志里打印的那份配置：口令规则只说设没设，不打印内容（#164 评审 N2）。
+fn config_for_log(cfg: &config::Config) -> config::Config {
+    let mut c = cfg.clone();
+    if c.voiceprint_rule.is_some() {
+        c.voiceprint_rule = Some("<已设置，不打印>".into());
+    }
+    c
+}
+
 /// 给启动时抢救的录音补转写。失败只记日志：raw 已落盘，可用
 /// `agentear --transcribe <raw/audio/<hash>.wav>` 手动重跑。
 fn transcribe_recovered(store: &store::Store, asr: &dyn engine::AsrEngine, r: &store::Recovered) {
@@ -1782,6 +1794,8 @@ fn record_cue(cue: Option<cue::Cue>) {
 
 fn begin(store: &store::Store) -> Result<State> {
     let t0 = Instant::now();
+    // 口令门快照：按下的这一刻（松键时再拍一张，取并集）
+    let gate_at_press = gate_snapshot();
     log::debug!("打开麦克风……（首次运行时 macOS 会在此弹出权限请求）");
     // **一次读完，两处都用这一份快照。**
     //
@@ -1801,6 +1815,7 @@ fn begin(store: &store::Store) -> Result<State> {
         recorder,
         started: Instant::now(),
         asr_lang: cfg.asr_lang,
+        gate_at_press,
     })
 }
 
@@ -1810,12 +1825,17 @@ fn finish(state: State, store: &store::Store, asr: &dyn engine::AsrEngine) -> Re
         recorder,
         started,
         asr_lang,
+        gate_at_press,
     } = state
     else {
         return Ok(state);
     };
     // 松键那一刻：这一轮分段耗时的 t0（「说完到听到」从这里起算）。
     let t_release = Instant::now();
+    // 口令门的快照也在这一刻取（#164 评审 B2.1），并与按下时那张取并集（grok 复核）：
+    // 这一轮要不要截下，按「按下或松开时」的状态定；之后 ASR 慢、待确认在转写期间过期，
+    // 也照样截下——口令不能因为过期就上屏。
+    let gate = release_gate(gate_at_press);
 
     // 收尾：把停止瞬间还在缓冲里的采样也写进去
     let tail = recorder.drain();
@@ -1828,6 +1848,22 @@ fn finish(state: State, store: &store::Store, asr: &dyn engine::AsrEngine) -> Re
     // 模式在结束时不会变，所以就按此刻的模式挑（与 `cue::for_intent(End)` 同一判据）。
     record_cue(Some(cue::end_for(config::get().talk_mode)));
 
+    finish_recorded(session, started, asr_lang, t_release, gate, store, asr)
+}
+
+/// 松键之后、麦克风已经关掉的那一半：短按确认 / 提交 raw / 转写 / 口令门 / 上屏……
+///
+/// 从 `finish` 拆出来是为了**可测**（#164 评审 B3）：录音器要真麦克风，这一半不用，
+/// 测试可以拿一段写好的 `store::Session` + 假 ASR 走守护进程同一条路径。
+fn finish_recorded(
+    session: store::Session,
+    started: Instant,
+    asr_lang: asr::AsrLang,
+    t_release: Instant,
+    gate: voiceprint::session::GateSnapshot,
+    store: &store::Store,
+    asr: &dyn engine::AsrEngine,
+) -> Result<State> {
     let secs = session.duration_secs();
     if secs < 0.3 {
         // **「按一下录音键」就是确认。**
@@ -1839,6 +1875,22 @@ fn finish(state: State, store: &store::Store, asr: &dyn engine::AsrEngine) -> Re
         //   · 按键后说话 → 有转写 → 交给 `classify_confirmation` 判词
         // 这也正是原来「录音过短（<0.3s）丢弃」那条路的复用——
         // 那个长度里本来就不可能有话。
+        //
+        // **口令开关开着时短按不能确认**（PR3）：0.3 秒里不可能说出口令，
+        // 短按放行等于 `voiceprint_confirm` 没开。改为念「请说口令确认」，
+        // 待确认保留（让用户在过期前张嘴说口令）。路由判据是纯函数
+        // `voiceprint::session::short_press_blocked`，有真值表钉住。
+        // 「有待确认」= 本地**或**宿主任何一边有（#164 评审 B1：附着时只看宿主那边，
+        // 留在本地槽里的待确认就会被下面的 `has_pending()` 分支短按放行）。
+        // 现读一次（grok 复核）：松键之后才打开的开关、录音中才冒出的待确认也算。
+        let confirm_now = gate.confirm_on || passphrase_required_now();
+        let pending_now = gate.any_pending() || has_pending() || host::has_awaiting();
+        if voiceprint::session::short_press_blocked(confirm_now, pending_now) {
+            log::info!("短按录音键，但口令确认开着 → 不确认，等用户说口令");
+            speak_notice(&config::get(), "请说口令确认");
+            tray::set(tray::Status::Idle);
+            return Ok(State::Idle);
+        }
         if attached_keypress_confirm() {
             tray::set(tray::Status::Idle);
             return Ok(State::Idle);
@@ -1911,6 +1963,22 @@ fn finish(state: State, store: &store::Store, asr: &dyn engine::AsrEngine) -> Re
             );
             let raw_text = paste::sanitize(&t.text);
 
+            // —— 声纹口令守卫（PR3）：转写完成、**纠错与上屏之前**，按松键时的快照截下这一轮 ——
+            //
+            // 被截下的轮次（录入样本 / 验证一次 / 口令 / 取消句）**不上屏、不进剪贴板、
+            // 不进知识库与 routes、不走指令表和对话、不发宿主**；raw 音频在上面已经照常提交落盘
+            // （存储层不变量，不动）。排在术语纠错**之前**（#164 评审 B2.2）：否则口令原文
+            // 会被送进纠错边车、改动时还会被那行 INFO 日志原样写进 agentear.log，
+            // 而且验证判的是「纠错后」的文字。日志只写 reason_code 与分数，不写转写原文。
+            if voiceprint_gate(store, &gate, &committed.path, &raw_text) {
+                if let Some(r) = itr.take() {
+                    r.finish("voiceprint");
+                }
+                timings::finish("voiceprint");
+                tray::set(tray::Status::Idle);
+                return Ok(State::Idle);
+            }
+
             // 术语纠错。**默认关**，开了也只是尽力而为：
             // 边车没起、超时、返回垃圾，一律退回原文继续上屏——
             // 用户宁可拿到一句有错别字的话，也不想按完键什么都没有。
@@ -1920,6 +1988,10 @@ fn finish(state: State, store: &store::Store, asr: &dyn engine::AsrEngine) -> Re
                 log::debug!("纠错 开始");
             }
             let (text, corrected) = if cfg.correct_terms {
+                // 测试接缝：记一次「这一轮走到了纠错」（纠错器在测试里连不上边车，
+                // 不发请求，没法从对端数）——钉住被截下的轮次不纠错（#164 评审 B2.2）
+                #[cfg(test)]
+                test_seams::CORRECTIONS.with(|c| c.set(c.get() + 1));
                 let t_fix = Instant::now();
                 let url = cfg.llm_url.as_deref().unwrap_or(correct::DEFAULT_URL);
                 // 每次都重新读术语表：用户改完下次录音即生效，不用重启。
@@ -2058,7 +2130,8 @@ fn finish(state: State, store: &store::Store, asr: &dyn engine::AsrEngine) -> Re
             // 先进剪贴板再谈上屏。上屏失败还能手动 ⌘V，顺序反过来就没有退路了。
             match copy_to_clipboard(&delivered.text) {
                 Ok(()) => {
-                    let pasted = if paste::enabled() {
+                    // 测试里不发 ⌘V（剪贴板在测试里也只记到内存，见 `copy_to_clipboard`）
+                    let pasted = if paste::enabled() && !cfg!(test) {
                         match paste::paste() {
                             Ok(()) => " → 已上屏",
                             Err(e) => {
@@ -2340,6 +2413,11 @@ fn run_command_turn(
     if has_pending() {
         match commands::classify_confirmation(text) {
             commands::Reply::Confirm => {
+                // 口令确认开着（现读）：文字「确认」不能代替口令，待确认留着（grok 复核）
+                if passphrase_required_now() {
+                    refuse_text_consent(cfg);
+                    return CommandTurn::Handled;
+                }
                 let Some(pending) = take_pending() else {
                     return CommandTurn::NotMine;
                 };
@@ -2384,6 +2462,19 @@ fn run_command_turn(
     }
 }
 
+/// 口令确认开关**此刻**开没开。所有「文字 / 按键同意 → 执行」的地方都现读它，
+/// 不用松键时的快照：ASR 期间才打开开关，这一句「确认」也不能执行（grok 复核 #164）。
+fn passphrase_required_now() -> bool {
+    config::get().voiceprint_confirm
+}
+
+/// 拒绝一次文字同意：待确认原样留着，提示改说口令。
+fn refuse_text_consent(cfg: &config::Config) {
+    log::info!("口令确认开着：文字「确认」不能代替口令，不执行");
+    println!("🔐 口令确认开着：说「确认」不算，请说口令确认（什么都没执行）");
+    speak_notice(cfg, "请说口令确认");
+}
+
 /// 附着模式：确认归宿主（B8）。短按录音键 = 对那条待确认的 proposal 答「confirm」，
 /// **AgentEar 自己不执行**——执行方只有宿主。返回是否消费了这次短按。
 fn attached_keypress_confirm() -> bool {
@@ -2419,6 +2510,14 @@ fn run_command_turn_attached(
     text: &str,
     content_hash: &str,
 ) -> CommandTurn {
+    // 口令确认开着（现读）：文字「确认」不能代替口令。不取走 proposal，宿主那边继续等（grok 复核）
+    if passphrase_required_now()
+        && host::has_awaiting()
+        && commands::classify_confirmation(text) == commands::Reply::Confirm
+    {
+        refuse_text_consent(cfg);
+        return CommandTurn::Handled;
+    }
     if let Some(proposal) = host::take_awaiting_gen() {
         let judged = commands::classify_confirmation(text);
         let confirm = host::confirm_reply_for(Some(text));
@@ -2622,6 +2721,371 @@ fn run_confirmed(store: &store::Store, cfg: &config::Config, pending: commands::
             println!("⚡ {msg}");
         }
         Err(e) => log::error!("（已确认）指令执行失败: {e:#}"),
+    }
+}
+
+// ------------------------------------------------- 声纹口令接入守护进程（PR3）
+//
+// 定位：防混淆，不是安全认证（实测 VoxCPM 克隆声音能过声纹阈值）。
+// 被截下的轮次不上屏、不进剪贴板/知识库/routes、不走指令表和对话；
+// 日志只写 reason_code 与分数，不写转写原文与规则内容。
+
+/// 念一句提示（声纹口令流程用）：先打印 + 记日志，再尽量用现有 TTS 念——
+/// 没有 TTS / 合成失败就只打印和记日志，不挡流程。**播报单独开线程**，
+/// 不能让 worker 主循环卡在播放上回不了读按键的地方（2026-09-20 那个真 bug）。
+/// 菜单（tray）触发意图时也要念，所以是 `pub(crate)`。
+pub(crate) fn speak_notice(cfg: &config::Config, text: &str) {
+    println!("{text}");
+    log::info!("声纹口令提示：{text}");
+    // 测试里不出声：记到内存供断言
+    #[cfg(test)]
+    {
+        let _ = cfg;
+        test_seams::NOTICES.with(|n| n.borrow_mut().push(text.to_string()));
+    }
+    #[cfg(not(test))]
+    {
+        let engines = talk::Engines::from_config(cfg);
+        let lang = cfg.talk_lang;
+        let line = text.to_string();
+        std::thread::spawn(move || {
+            if let Err(e) = talk::speak(&engines, &line, lang) {
+                log::info!("提示没念出来（没有可用 TTS，已打印到日志）: {e:#}");
+            }
+        });
+    }
+}
+
+/// 松键那一刻的口令门快照（#164 评审 B1 / B2.1）。
+///
+/// 待确认两边都看：本地槽（独立模式）**和**宿主那边的 proposal——只看一边，
+/// 另一边的待确认就会被短按 / 「确认」放行。
+fn gate_snapshot() -> voiceprint::session::GateSnapshot {
+    let (intent, intent_gen) = voiceprint::session::current();
+    voiceprint::session::GateSnapshot {
+        confirm_on: config::get().voiceprint_confirm,
+        local_pending: has_pending(),
+        host_awaiting: host::has_awaiting(),
+        intent,
+        intent_gen,
+    }
+}
+
+/// 松键时的口令门快照：现拍一张，与按下时那张取并集。
+fn release_gate(at_press: voiceprint::session::GateSnapshot) -> voiceprint::session::GateSnapshot {
+    at_press.union(gate_snapshot())
+}
+
+/// 口令门 / 声纹意图的路由与处理。返回 true = 这一轮被截下（调用方到此为止，
+/// **不上屏、不进剪贴板、不落库、不纠错、不发宿主**）。
+///
+/// 路由完全按松键时的快照（`gate`）定：之后待确认或意图过期，也照样截下。
+fn voiceprint_gate(
+    store: &store::Store,
+    gate: &voiceprint::session::GateSnapshot,
+    wav_path: &std::path::Path,
+    text: &str,
+) -> bool {
+    use voiceprint::session::Route;
+    let is_cancel = voiceprint::session::is_gate_cancel(text);
+    let route = voiceprint::session::route_turn(
+        gate.intent,
+        gate.confirm_on,
+        gate.any_pending(),
+        is_cancel,
+    );
+    if route == Route::PassThrough {
+        return false;
+    }
+    let cfg = config::get();
+    match route {
+        Route::PassThrough => unreachable!(),
+        Route::EnrollSample => handle_enroll_sample(&cfg, wav_path, gate.intent_gen),
+        Route::VerifyOnce => {
+            let outcome = run_voiceprint_verify(&cfg, wav_path, text);
+            speak_notice(&cfg, &outcome.user_message());
+            voiceprint::session::consume_verify_once(gate.intent_gen);
+        }
+        Route::PassphraseGate { is_cancel } => {
+            handle_passphrase_gate(store, &cfg, gate, wav_path, text, is_cancel)
+        }
+    }
+    true
+}
+
+/// 加载声纹模型做打分器；没装返回 None（调用方用占位 scorer，verify 先报 model_missing）。
+/// 和 CLI `--voiceprint-*` 那条路同一套加载写法。
+fn voiceprint_embedder() -> Result<Option<voiceprint::embed::Embedder>> {
+    if !voiceprint::model::is_installed() {
+        return Ok(None);
+    }
+    let p = voiceprint::model::model_path().context("数据目录未初始化")?;
+    Ok(Some(voiceprint::embed::Embedder::load(&p)?))
+}
+
+/// 跑一次完整验证（守护进程版）：不给转写就拿这一轮的；判定器按配置组装，
+/// mock 引擎 / 边车没起时用 ErrorJudge 顶位，让 verify 走 judge_unavailable 而不是静默放行。
+fn run_voiceprint_verify(
+    cfg: &config::Config,
+    wav_path: &std::path::Path,
+    transcript: &str,
+) -> voiceprint::verify::Outcome {
+    // 测试接缝（#164 评审 B3）：CI 没有声纹模型也没有判定边车，用假验证器顶上，
+    // 才能测「口令门的接线」本身（失败不执行、通过恰好执行一次……）。
+    #[cfg(test)]
+    if let Some(o) = test_seams::fake_verify(transcript) {
+        return o;
+    }
+    let samples = match voiceprint::wav::read_wav_16k(wav_path) {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!("读口令录音失败: {e:#}");
+            return voiceprint::verify::Outcome::TooShort;
+        }
+    };
+    let data_root = match data_root() {
+        Ok(d) => d,
+        Err(e) => {
+            log::error!("取数据目录失败: {e:#}");
+            return voiceprint::verify::Outcome::ModelMissing;
+        }
+    };
+    let scorer: Box<dyn voiceprint::verify::VoiceScorer> = match voiceprint_embedder() {
+        Ok(Some(e)) => Box::new(e),
+        Ok(None) => Box::new(voiceprint::verify::UnavailableScorer),
+        Err(e) => {
+            log::error!("加载声纹模型失败: {e:#}");
+            Box::new(voiceprint::verify::UnavailableScorer)
+        }
+    };
+    let judge: Box<dyn voiceprint::rule::RuleJudge> =
+        match voiceprint::rule::LlmJudge::from_config(cfg) {
+            Ok(j) => Box::new(j),
+            Err(e) => Box::new(voiceprint::rule::ErrorJudge(format!("{e:#}"))),
+        };
+    voiceprint::verify::verify(cfg, &data_root, scorer.as_ref(), judge.as_ref(), &samples, transcript)
+}
+
+/// 意图 = 录入声纹：把这一轮 raw wav 收进**第 `gen` 代**录入的样本；太短不计数，
+/// 够 3 段就 enroll + save。这一轮已被路由截下，不会上屏。
+fn handle_enroll_sample(cfg: &config::Config, wav_path: &std::path::Path, gen: u64) {
+    // 录入样本最短 1.5 s：太短算不出稳定向量，白攒一段噪声进平均
+    let samples = match voiceprint::wav::read_wav_16k(wav_path) {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!("读录入样本失败: {e:#}");
+            speak_notice(cfg, "这段没录上，再说一句");
+            return;
+        }
+    };
+    if (samples.len() as f32) < 1.5 * voiceprint::wav::TARGET_RATE as f32 {
+        speak_notice(cfg, "这句太短，再说一句");
+        return;
+    }
+    // 松键时在录、处理时已经过期 / 被删 / 被重开：这一段不收（照样截下，不上屏）
+    let Some(count) = voiceprint::session::push_sample(gen, samples) else {
+        log::info!("声纹录入已经结束或过期，这一段不收");
+        speak_notice(cfg, "录入已经结束了，要录请在菜单里重新点「录入声纹」");
+        return;
+    };
+    let need = voiceprint::profile::MIN_SAMPLES;
+    if count < need {
+        speak_notice(cfg, &format!("还差 {} 句", need - count));
+        return;
+    }
+    // 够段数：enroll + 落盘，然后清掉意图（take_collected 只取这一代）
+    let Some(collected) = voiceprint::session::take_collected(gen) else {
+        return;
+    };
+    let data_root = match data_root() {
+        Ok(d) => d,
+        Err(e) => {
+            log::error!("取数据目录失败: {e:#}");
+            speak_notice(cfg, "声纹没录上，看日志里的原因");
+            return;
+        }
+    };
+    let embedder = match voiceprint_embedder() {
+        Ok(Some(e)) => e,
+        _ => {
+            // 菜单入口在设置意图前会先确保模型装好；到这里还没有就是被删了
+            log::warn!("录入时声纹模型不在，取消本次录入");
+            speak_notice(cfg, "声纹模型还没下载，先在菜单里点「录入声纹」重下");
+            return;
+        }
+    };
+    finalize_enroll(cfg, &data_root, &embedder, gen, &collected);
+}
+
+/// 够段数之后：算向量 → 平均 → **核对这一代录入没被删除作废** → 落盘。
+///
+/// 落盘走 `session::commit_enroll`（grok 复核 #164）：算向量要一会儿，期间用户点了「删除声纹」，
+/// 这次录入就作废，不许把刚删掉的 `profile.json` 写回去。打分器用 trait，测试可换假的。
+fn finalize_enroll(
+    cfg: &config::Config,
+    data_root: &std::path::Path,
+    scorer: &dyn voiceprint::verify::VoiceScorer,
+    gen: u64,
+    collected: &[Vec<f32>],
+) {
+    let profile = collected
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            scorer
+                .embed(s)
+                .with_context(|| format!("第 {} 段录音算不了声纹（太短或噪声太大），重录这一段", i + 1))
+        })
+        .collect::<Result<Vec<_>>>()
+        .and_then(|embs| voiceprint::profile::enroll_from_embeddings(&embs));
+    let profile = match profile {
+        Ok(p) => p,
+        Err(e) => {
+            log::error!("声纹录入失败: {e:#}");
+            speak_notice(cfg, "声纹没录上，看日志里的原因，可以重录");
+            return;
+        }
+    };
+    match voiceprint::session::commit_enroll(gen, || voiceprint::profile::save(data_root, &profile)) {
+        None => {
+            log::info!("录入过程中声纹被删除，这次录入作废，不写档案");
+            speak_notice(cfg, "声纹已删除，这次录入作废");
+        }
+        Some(Ok(())) => {
+            log::info!("声纹已录入 {} 段", profile.samples);
+            speak_notice(cfg, "声纹已录入");
+        }
+        Some(Err(e)) => {
+            log::error!("声纹录入失败: {e:#}");
+            speak_notice(cfg, "声纹没录上，看日志里的原因，可以重录");
+        }
+    }
+}
+
+/// 口令门（松键时 `voiceprint_confirm` 开着且有待确认）：这一轮当口令，**不上屏**。
+///
+/// **只答复松键时那一边的待确认**（#164 评审 B1 反向情形）：给宿主 proposal 说的口令
+/// 绝不拿去确认本地槽里的动作，反之亦然——验证期间连接断了 / 刚附着上，都不串。
+///
+/// - 是取消句 → 走原取消逻辑（本地 drop_pending；宿主发 reject），
+///   取消句同样不上屏，也不把 spoken text 转发给宿主（口令内容不外泄）。
+/// - 待确认在转写期间已经过期 → 照样截下，不验证（不白占防重放表），提示已过期。
+/// - 否则跑 verify：通过 → 本地 `run_confirmed` / 宿主发 confirm；
+///   不通过 → 念 `user_message()`，**待确认保留**（过期前还能再试）。
+///   模型/档案/规则缺失同样只是念提示 + 保留待确认，不退回「说确认」——
+///   开关开着就要求口令，退回去等于开关没用。
+fn handle_passphrase_gate(
+    store: &store::Store,
+    cfg: &config::Config,
+    gate: &voiceprint::session::GateSnapshot,
+    wav_path: &std::path::Path,
+    text: &str,
+    is_cancel: bool,
+) {
+    // 松键时是哪一边在等。两边同时有不该发生（附着时本地槽会被清掉）；真出现就只认宿主那边，
+    // 本地那条不碰——宁可让它过期，也不让一句口令确认两件事。
+    let for_host = gate.host_awaiting;
+    let still_pending = if for_host { host::has_awaiting() } else { has_pending() };
+    if is_cancel {
+        if for_host {
+            match host::take_awaiting_gen() {
+                // 文本不转发：这是取消口令的那句话，不该进宿主
+                Some(proposal) if host::attached() => {
+                    if host::reply_to(&proposal, false, None) {
+                        println!("⛔ 已取消（已告诉 Agent24）");
+                    } else {
+                        println!("⚠️ 答复没送达 Agent24，刚才那条指令不会执行");
+                    }
+                }
+                _ => println!("⛔ Agent24 那条待确认已经不在了，什么都没执行"),
+            }
+        } else {
+            drop_pending("用户说了取消（口令确认开着）");
+            println!("⛔ 已取消，没有发出去");
+        }
+        return;
+    }
+    if !still_pending {
+        log::info!("口令这一轮转写完时待确认已经过期 → 截下、不验证、不执行");
+        speak_notice(cfg, "刚才那条已经过期了，什么都没执行，要做请重说一遍");
+        return;
+    }
+    let outcome = run_voiceprint_verify(cfg, wav_path, text);
+    // verify 内部已按 reason_code + 分数写了日志；这里只播报用户文案
+    if !outcome.passed() {
+        // 不通过（含 NoProfile/NoRule/ModelMissing）：念提示，待确认保留
+        speak_notice(cfg, &outcome.user_message());
+        return;
+    }
+    if for_host {
+        match host::take_awaiting_gen() {
+            // 口令原文不转发给宿主，只送 confirm 信号
+            Some(proposal) if host::attached() => {
+                if host::reply_to(&proposal, true, None) {
+                    println!("✔ 已确认，交给 Agent24 执行");
+                } else {
+                    println!("⚠️ 确认没送达 Agent24，这条指令不会执行，请重说一遍");
+                }
+            }
+            _ => speak_notice(cfg, "和 Agent24 的连接断了，这条指令没有执行"),
+        }
+    } else if host::attached() {
+        // 验证期间刚附着上：本地槽已随附着作废，确认归宿主，本地不执行
+        log::info!("口令通过，但验证期间附着了 Agent24 → 本地待确认已作废，不执行");
+        drop_pending("验证期间附着了 Agent24");
+    } else if let Some(pending) = take_pending() {
+        log::info!("口令通过 → 确认「{}」", pending.hit.phrase);
+        run_confirmed(store, cfg, pending);
+    } else {
+        speak_notice(cfg, "刚才那条已经过期了，什么都没执行，要做请重说一遍");
+    }
+}
+
+/// 测试接缝：假验证器、提示与剪贴板记到内存（#164 评审 B3）。都是线程局部的——
+/// 测试直接在本线程里调 `finish_recorded`，互不串。
+#[cfg(test)]
+mod test_seams {
+    use crate::voiceprint::verify::Outcome;
+    use std::cell::RefCell;
+
+    type FakeVerify = Box<dyn FnMut(&str) -> Outcome>;
+
+    thread_local! {
+        pub static VERIFY: RefCell<Option<FakeVerify>> = const { RefCell::new(None) };
+        pub static NOTICES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        pub static CLIPBOARD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        pub static CORRECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub fn fake_verify(transcript: &str) -> Option<Outcome> {
+        // 先取出来再调：假验证器里可能要模拟「验证期间用户点了菜单」之类的副作用
+        let mut f = VERIFY.with(|v| v.borrow_mut().take())?;
+        let o = f(transcript);
+        VERIFY.with(|v| *v.borrow_mut() = Some(f));
+        Some(o)
+    }
+
+    pub fn set_verify(f: impl FnMut(&str) -> Outcome + 'static) {
+        VERIFY.with(|v| *v.borrow_mut() = Some(Box::new(f)));
+    }
+
+    pub fn reset() {
+        VERIFY.with(|v| *v.borrow_mut() = None);
+        NOTICES.with(|n| n.borrow_mut().clear());
+        CLIPBOARD.with(|c| c.borrow_mut().clear());
+        CORRECTIONS.with(|c| c.set(0));
+    }
+
+    pub fn corrections() -> usize {
+        CORRECTIONS.with(|c| c.get())
+    }
+
+    pub fn notices() -> Vec<String> {
+        NOTICES.with(|n| n.borrow().clone())
+    }
+
+    pub fn clipboard() -> Vec<String> {
+        CLIPBOARD.with(|c| c.borrow().clone())
     }
 }
 
@@ -3582,9 +4046,17 @@ fn init_logging() {
     b.init();
 }
 
+#[cfg(not(test))]
 fn copy_to_clipboard(text: &str) -> Result<()> {
     let mut cb = arboard::Clipboard::new()?;
     cb.set_text(text.to_string())?;
+    Ok(())
+}
+
+/// 测试不碰真剪贴板：记到内存，供断言「被截下的轮次没进剪贴板」。
+#[cfg(test)]
+fn copy_to_clipboard(text: &str) -> Result<()> {
+    test_seams::CLIPBOARD.with(|c| c.borrow_mut().push(text.to_string()));
     Ok(())
 }
 
@@ -4256,6 +4728,481 @@ mod host_wiring_tests {
         fake.set_attached(false);
         assert!(!attached_keypress_confirm(), "连接断了：不消费这次短按");
         host::detach(&cfg);
+    }
+
+    // ---------------------------------------------- 声纹口令门的守护进程接线（#164 评审 B1–B3）
+    //
+    // 走 `finish_recorded`——守护进程松键之后的同一条路径（只把麦克风换成写好的录音段、
+    // ASR 换成定死的转写、声纹验证换成假验证器）。执行与否用计数监听判（http_post 真连过来才算）。
+
+    /// 定死转写的 ASR；`hook` 在转写时跑一次，模拟「转写期间」发生的事（待确认过期、用户点菜单…）。
+    struct FixedAsr {
+        text: &'static str,
+        hook: Box<dyn Fn() + Send + Sync>,
+    }
+
+    impl engine::AsrEngine for FixedAsr {
+        fn name(&self) -> &'static str {
+            "fixed"
+        }
+        fn supports(&self, _: asr::AsrLang) -> bool {
+            true
+        }
+        fn preflight(&self, _: asr::AsrLang) -> Result<()> {
+            Ok(())
+        }
+        fn transcribe(&self, _: &std::path::Path, _: asr::AsrLang) -> Result<asr::Transcript> {
+            (self.hook)();
+            Ok(asr::Transcript { text: self.text.to_string(), lang: Some("zh".into()) })
+        }
+    }
+
+    fn asr_says(text: &'static str) -> FixedAsr {
+        FixedAsr { text, hook: Box::new(|| {}) }
+    }
+
+    /// 测试改的是全局配置（`finish` 现读）：结束时原样放回。
+    struct CfgRestore(config::Config);
+    impl Drop for CfgRestore {
+        fn drop(&mut self) {
+            let old = self.0.clone();
+            config::update(|c| *c = old);
+            test_seams::reset();
+        }
+    }
+
+    /// 改全局配置，并**钉死输入法模式**：对话模式下普通轮次会起回答线程、念确认问句，
+    /// 边车不在时还会走 `say` 提示——测试绝不能出声（2026-12-16 变异测试在 jason 机器上真念过）。
+    fn with_cfg(f: impl FnOnce(&mut config::Config)) -> CfgRestore {
+        let old = config::get();
+        config::update(|c| {
+            f(c);
+            c.talk_mode = config::TalkMode::InputMethod;
+        });
+        test_seams::reset();
+        CfgRestore(old)
+    }
+
+    /// 走一轮：`secs` 秒录音（< 0.3 = 短按），快照在「松键」时取。
+    fn vp_turn(store: &store::Store, secs: f32, asr: &FixedAsr) -> State {
+        assert_eq!(config::get().talk_mode, config::TalkMode::InputMethod, "测试不许进对话模式（会出声）");
+        let gate = gate_snapshot();
+        let mut session = store.begin().unwrap();
+        let n = (secs * 16_000.0) as usize;
+        let pcm: Vec<i16> = (0..n).map(|i| ((i as f32 * 0.05).sin() * 3000.0) as i16).collect();
+        session.write(&pcm).unwrap();
+        finish_recorded(session, Instant::now(), asr::AsrLang::Auto, Instant::now(), gate, store, asr)
+            .unwrap()
+    }
+
+    fn passed() -> voiceprint::verify::Outcome {
+        voiceprint::verify::Outcome::Passed { score: 0.9 }
+    }
+
+    fn failed() -> voiceprint::verify::Outcome {
+        voiceprint::verify::Outcome::RuleFailed { score: 0.9, why: "测试".into() }
+    }
+
+    /// 假验证器 + 调用计数。
+    fn fake_verifier(
+        mut outcome: impl FnMut() -> voiceprint::verify::Outcome + 'static,
+    ) -> std::rc::Rc<std::cell::Cell<usize>> {
+        let n = std::rc::Rc::new(std::cell::Cell::new(0));
+        let n2 = n.clone();
+        test_seams::set_verify(move |_| {
+            n2.set(n2.get() + 1);
+            outcome()
+        });
+        n
+    }
+
+    fn hits_after_settle(hits: &Arc<std::sync::atomic::AtomicUsize>) -> usize {
+        std::thread::sleep(Duration::from_millis(300));
+        hits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// 被截下的一轮：没进剪贴板、没写转写、没写 routes。
+    fn assert_swallowed(store: &store::Store) {
+        assert!(test_seams::clipboard().is_empty(), "被截下的轮次不许进剪贴板");
+        for d in ["derived/transcripts", "routes"] {
+            let files: Vec<_> = std::fs::read_dir(store.root().join(d))
+                .map(|it| it.flatten().filter(|e| e.path().is_file()).collect())
+                .unwrap_or_default();
+            assert!(files.is_empty(), "被截下的轮次不许落库：{d} 里有 {files:?}");
+        }
+    }
+
+    /// 在本地槽里放一条待确认（不经 run_command_turn，附着时也能放）。
+    fn stash_local(store: &store::Store, cfg: &config::Config, text: &str) {
+        let all = commands::load(store.root()).unwrap();
+        let hit = commands::match_text(&all, text).unwrap();
+        stash_pending(hit, HASH, text, cfg);
+    }
+
+    /// B1：独立模式留下的本地待确认 → 附着 Agent24 → 口令确认开着时短按：**不执行**。
+    /// 附着本身就作废本地槽；就算本地槽里还有（直接塞一条），短按也被口令门拦下。
+    #[test]
+    fn vp_short_press_after_attach_never_runs_a_local_pending() {
+        let (_g, store, cfg) = setup();
+        let _s = voiceprint::session::test_guard();
+        let _c = with_cfg(|c| c.voiceprint_confirm = true);
+        let (url, hits) = counting_listener();
+        write_commands(&store, &hook_table(&url));
+
+        assert!(matches!(run_command_turn(&store, &cfg, "记到钩子 买牛奶", HASH), CommandTurn::Asked));
+        assert!(has_pending());
+        let fake = Arc::new(host::FakeHost::new());
+        host::attach(fake.clone());
+        assert!(!has_pending(), "附着时本地待确认作废（确认归宿主）");
+        assert!(matches!(vp_turn(&store, 0.1, &asr_says("")), State::Idle));
+        assert_eq!(hits_after_settle(&hits), 0);
+
+        // 本地槽里仍有一条（附着期间不该有，但别靠这一道）：短按照样拦下
+        stash_local(&store, &cfg, "记到钩子 买牛奶");
+        assert!(matches!(vp_turn(&store, 0.1, &asr_says("")), State::Idle));
+        assert_eq!(hits_after_settle(&hits), 0, "口令确认开着：短按不许执行本地待确认");
+        assert!(has_pending(), "被拦下的短按不动待确认");
+        assert!(test_seams::notices().iter().any(|n| n == "请说口令确认"));
+        assert!(events_of(&fake, "confirm_reply").is_empty());
+        drop_pending("测试结束");
+        host::detach(&cfg);
+    }
+
+    /// B3：有待确认时，口令不通过 → 不执行、不发 confirm_reply；通过 → 恰好执行一次。
+    /// 本地（独立模式）与宿主（附着）两边都验。
+    #[test]
+    fn vp_gate_failed_passphrase_runs_nothing_passing_runs_exactly_once() {
+        let (_g, store, cfg) = setup();
+        let _s = voiceprint::session::test_guard();
+        let _c = with_cfg(|c| c.voiceprint_confirm = true);
+        let (url, hits) = counting_listener();
+        write_commands(&store, &hook_table(&url));
+
+        // —— 本地 ——
+        run_command_turn(&store, &cfg, "记到钩子 买牛奶", HASH);
+        let ok = std::rc::Rc::new(std::cell::Cell::new(false));
+        let ok2 = ok.clone();
+        let calls = fake_verifier(move || if ok2.get() { passed() } else { failed() });
+        vp_turn(&store, 1.0, &asr_says("木头桌子27"));
+        assert_eq!(calls.get(), 1, "这一轮走了口令验证");
+        assert_eq!(hits_after_settle(&hits), 0, "口令不通过：不执行");
+        assert!(has_pending(), "不通过：待确认保留，过期前还能再试");
+        assert!(test_seams::notices().iter().any(|n| n == "口令不符合规则"));
+        assert_swallowed(&store);
+        ok.set(true);
+        vp_turn(&store, 1.0, &asr_says("木头桌子28"));
+        assert_eq!(hits_after_settle(&hits), 1, "口令通过：恰好执行一次");
+        assert!(!has_pending());
+        assert_swallowed(&store);
+
+        // —— 宿主 ——
+        let fake = Arc::new(host::FakeHost::new());
+        host::attach(fake.clone());
+        run_command_turn(&store, &cfg, "记到钩子 买牛奶", HASH);
+        assert!(host::has_awaiting());
+        ok.set(false);
+        vp_turn(&store, 1.0, &asr_says("木头桌子29"));
+        assert!(events_of(&fake, "confirm_reply").is_empty(), "不通过：不发 confirm_reply");
+        assert!(host::has_awaiting());
+        ok.set(true);
+        vp_turn(&store, 1.0, &asr_says("木头桌子30"));
+        let replies = events_of(&fake, "confirm_reply");
+        assert_eq!(replies.len(), 1, "通过：恰好一条 confirm_reply");
+        assert_eq!(replies[0]["payload"]["reply"], "confirm");
+        assert!(replies[0]["payload"].get("text").is_none(), "口令原文不转发给宿主");
+        assert!(events_of(&fake, "transcript").is_empty(), "口令不作为转写发给宿主");
+        assert_eq!(hits_after_settle(&hits), 1, "附着时本地零执行");
+        assert_eq!(calls.get(), 4);
+        assert_swallowed(&store);
+        host::detach(&cfg);
+    }
+
+    /// B3：口令确认开着、有待确认时说「确认」——当口令验（判不过），**不执行**、不上屏。
+    #[test]
+    fn vp_spoken_confirm_does_not_execute_when_passphrase_is_required() {
+        let (_g, store, cfg) = setup();
+        let _s = voiceprint::session::test_guard();
+        let _c = with_cfg(|c| c.voiceprint_confirm = true);
+        let (url, hits) = counting_listener();
+        write_commands(&store, &hook_table(&url));
+        run_command_turn(&store, &cfg, "记到钩子 买牛奶", HASH);
+        let calls = fake_verifier(failed);
+        vp_turn(&store, 1.0, &asr_says("确认"));
+        assert_eq!(calls.get(), 1, "「确认」被当口令送去验证");
+        assert_eq!(hits_after_settle(&hits), 0, "说「确认」不能代替口令");
+        assert!(has_pending());
+        assert_swallowed(&store);
+        drop_pending("测试结束");
+    }
+
+    /// B2.1：松键时有待确认，转写期间过期——这一轮**照样截下**：不上屏、不进剪贴板、不落库，
+    /// 也不再验证（不执行任何东西）。
+    #[test]
+    fn vp_turn_is_swallowed_even_if_pending_expires_during_asr() {
+        let (_g, store, cfg) = setup();
+        let _s = voiceprint::session::test_guard();
+        let _c = with_cfg(|c| c.voiceprint_confirm = true);
+        let (url, hits) = counting_listener();
+        write_commands(&store, &hook_table(&url));
+        run_command_turn(&store, &cfg, "记到钩子 买牛奶", HASH);
+        let calls = fake_verifier(passed);
+        let asr = FixedAsr {
+            text: "木头桌子27",
+            hook: Box::new(|| {
+                let mut slot = PENDING_CONFIRM.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(p) = slot.as_mut() {
+                    p.deadline = Instant::now() - Duration::from_secs(1);
+                }
+            }),
+        };
+        vp_turn(&store, 1.0, &asr);
+        assert_swallowed(&store);
+        assert_eq!(calls.get(), 0, "过期了就不验证（不白占防重放表）");
+        assert_eq!(hits_after_settle(&hits), 0);
+        assert!(test_seams::notices().iter().any(|n| n.contains("过期")));
+        drop_pending("测试结束");
+    }
+
+    /// B2.2：被截下的轮次不做术语纠错（口令原文不送纠错边车，也就不会进那行纠错日志），
+    /// 验证判的是 ASR 原文。对照：没有待确认的普通一轮照常走到纠错。
+    #[test]
+    fn vp_intercepted_turn_skips_term_correction() {
+        let (_g, store, cfg) = setup();
+        let _s = voiceprint::session::test_guard();
+        let _c = with_cfg(|c| {
+            c.voiceprint_confirm = true;
+            c.correct_terms = true;
+            // 指向没人监听的端口：对照组那一轮的纠错 / 标签都快速失败、退回原文
+            c.llm_url = Some("http://127.0.0.1:9".into());
+        });
+        let (url, _hits) = counting_listener();
+        write_commands(&store, &hook_table(&url));
+        run_command_turn(&store, &cfg, "记到钩子 买牛奶", HASH);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let seen2 = seen.clone();
+        test_seams::set_verify(move |t| {
+            *seen2.borrow_mut() = t.to_string();
+            failed()
+        });
+        vp_turn(&store, 1.0, &asr_says("木头桌子27"));
+        assert_eq!(test_seams::corrections(), 0, "被截下的轮次不走术语纠错");
+        assert_eq!(*seen.borrow(), "木头桌子27", "验证判的是 ASR 原文");
+        assert_swallowed(&store);
+        drop_pending("测试结束");
+
+        // 对照：没有待确认 → 这一轮照常上屏，也走到了纠错（证明上面的 0 不是因为纠错根本没开）
+        vp_turn(&store, 1.0, &asr_says("普通的一句话"));
+        assert_eq!(test_seams::corrections(), 1, "普通轮次照常纠错");
+        assert_eq!(test_seams::clipboard(), ["普通的一句话"]);
+    }
+
+    /// B1 反向：给宿主 proposal 说的口令，验证期间连接断了、本地又冒出一条待确认——
+    /// 口令**不许**拿去确认本地那条。
+    #[test]
+    fn vp_passphrase_for_a_host_proposal_never_confirms_a_local_action() {
+        let (_g, store, cfg) = setup();
+        let _s = voiceprint::session::test_guard();
+        let _c = with_cfg(|c| c.voiceprint_confirm = true);
+        let (url, hits) = counting_listener();
+        write_commands(&store, &hook_table(&url));
+        let fake = Arc::new(host::FakeHost::new());
+        host::attach(fake.clone());
+        run_command_turn(&store, &cfg, "记到钩子 买牛奶", HASH);
+        assert!(host::has_awaiting());
+        let store_root = store.root().to_path_buf();
+        let cfg2 = cfg.clone();
+        test_seams::set_verify(move |_| {
+            // 验证期间：连接断了（回独立模式），本地冒出一条新鲜的待确认
+            host::detach(&cfg2);
+            let s = store::Store::open(&store_root).unwrap();
+            stash_local(&s, &cfg2, "记到钩子 另一件事");
+            passed()
+        });
+        vp_turn(&store, 1.0, &asr_says("木头桌子27"));
+        assert_eq!(hits_after_settle(&hits), 0, "宿主那条的口令不许确认本地动作");
+        assert!(has_pending(), "本地那条原样留着");
+        drop_pending("测试结束");
+    }
+
+    /// N4 + 评审变异 3：验证一次收尾只清自己那一代的 VerifyOnce，验证期间新点的录入留着；
+    /// 松键之后才点的录入不会把这一轮收成样本 1。
+    #[test]
+    fn vp_intent_generations_are_respected_by_the_daemon_path() {
+        let (_g, store, _cfg) = setup();
+        let _s = voiceprint::session::test_guard();
+        let _c = with_cfg(|c| c.voiceprint_confirm = false);
+        voiceprint::session::start_verify_once();
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let c2 = calls.clone();
+        test_seams::set_verify(move |_| {
+            c2.set(c2.get() + 1);
+            voiceprint::session::start_enroll(); // 验证期间用户点了「录入声纹」
+            passed()
+        });
+        vp_turn(&store, 1.0, &asr_says("木头桌子27"));
+        assert_eq!(calls.get(), 1);
+        assert_swallowed(&store);
+        let (kind, gen) = voiceprint::session::current();
+        assert_eq!(kind, voiceprint::session::IntentKind::Enroll, "验证一次收尾不许清掉新录入");
+        voiceprint::session::clear_intent();
+
+        // 松键时没有意图，转写期间才点「录入声纹」：这一轮照常上屏，不收成样本
+        let asr = FixedAsr { text: "普通的一句话", hook: Box::new(voiceprint::session::start_enroll) };
+        vp_turn(&store, 1.0, &asr);
+        assert_eq!(test_seams::clipboard(), ["普通的一句话"], "松键时没有意图：照常上屏");
+        let (kind, gen2) = voiceprint::session::current();
+        assert_eq!(kind, voiceprint::session::IntentKind::Enroll);
+        assert_ne!(gen, gen2);
+        assert_eq!(voiceprint::session::push_sample(gen2, vec![0.0; 16000]), Some(1), "新录入从零开始");
+        voiceprint::session::clear_intent();
+    }
+
+    /// N1 + grok 复核：口令确认开着（现读配置）时，文字「确认」不执行——
+    /// 命令行 `--run-command … --reply 确认` 与守护进程走的都是 `run_command_turn` 这一处。
+    /// 独立模式：待确认留着；附着：proposal 不取走、不发 confirm_reply。开关关着照旧执行。
+    #[test]
+    fn text_confirm_is_refused_while_passphrase_is_required() {
+        let (_g, store, cfg) = setup();
+        let _s = voiceprint::session::test_guard();
+        let (url, hits) = counting_listener();
+        write_commands(&store, &hook_table(&url));
+        // cfg（调用方手里的旧快照）里开关是关的；全局配置此刻是开的——以现读为准
+        let c = with_cfg(|c| c.voiceprint_confirm = true);
+        assert!(!cfg.voiceprint_confirm);
+        run_command_turn(&store, &cfg, "记到钩子 买牛奶", HASH);
+        assert!(matches!(run_command_turn(&store, &cfg, "确认", HASH), CommandTurn::Handled));
+        assert_eq!(hits_after_settle(&hits), 0, "口令确认开着：文字确认不执行");
+        assert!(has_pending(), "待确认留着，等口令");
+        assert!(test_seams::notices().iter().any(|n| n == "请说口令确认"));
+
+        let fake = Arc::new(host::FakeHost::new());
+        host::attach(fake.clone());
+        run_command_turn(&store, &cfg, "记到钩子 买牛奶", HASH);
+        assert!(matches!(run_command_turn(&store, &cfg, "确认", HASH), CommandTurn::Handled));
+        assert!(events_of(&fake, "confirm_reply").is_empty(), "附着：不发 confirm");
+        assert!(host::has_awaiting(), "proposal 留着");
+        host::detach(&cfg);
+
+        drop(c); // 开关关回去：老路照旧
+        run_command_turn(&store, &cfg, "记到钩子 买牛奶", HASH);
+        run_command_turn(&store, &cfg, "确认", HASH);
+        assert_eq!(hits_after_settle(&hits), 1, "开关关着：说确认照旧执行");
+    }
+
+    /// grok 复核：松键之后才打开口令确认，短按也不能确认（现读开关）。
+    #[test]
+    fn short_press_rechecks_the_switch_at_execution_time() {
+        let (_g, store, cfg) = setup();
+        let _s = voiceprint::session::test_guard();
+        let (url, hits) = counting_listener();
+        write_commands(&store, &hook_table(&url));
+        run_command_turn(&store, &cfg, "记到钩子 买牛奶", HASH);
+        let gate = gate_snapshot(); // 松键时开关还关着
+        assert!(!gate.confirm_on);
+        let _c = with_cfg(|c| c.voiceprint_confirm = true);
+        let mut session = store.begin().unwrap();
+        session.write(&[0i16; 1600]).unwrap();
+        finish_recorded(session, Instant::now(), asr::AsrLang::Auto, Instant::now(), gate, &store, &asr_says(""))
+            .unwrap();
+        assert_eq!(hits_after_settle(&hits), 0);
+        assert!(has_pending());
+        drop_pending("测试结束");
+    }
+
+    /// grok 复核 High：按下录音键时有待确认，**录音中**过期 / 附着 Agent24 把本地待确认作废了——
+    /// 松键时那张快照里已经没有待确认，靠与按下时那张取并集，这一轮照样截下：
+    /// 不上屏、不进剪贴板、不落库、不发宿主，也不执行。
+    #[test]
+    fn vp_turn_is_swallowed_when_pending_vanishes_while_recording() {
+        let (_g, store, cfg) = setup();
+        let _s = voiceprint::session::test_guard();
+        let _c = with_cfg(|c| c.voiceprint_confirm = true);
+        let (url, hits) = counting_listener();
+        write_commands(&store, &hook_table(&url));
+        let calls = fake_verifier(passed);
+        let turn = |gate| {
+            let mut session = store.begin().unwrap();
+            session.write(&vec![100i16; 16_000]).unwrap();
+            finish_recorded(session, Instant::now(), asr::AsrLang::Auto, Instant::now(), gate, &store, &asr_says("木头桌子27"))
+                .unwrap();
+        };
+
+        // ① 录音中过期
+        run_command_turn(&store, &cfg, "记到钩子 买牛奶", HASH);
+        let press = gate_snapshot();
+        PENDING_CONFIRM.lock().unwrap().as_mut().unwrap().deadline = Instant::now() - Duration::from_secs(1);
+        let gate = release_gate(press);
+        assert!(!gate_snapshot().any_pending(), "松键时已经没有待确认");
+        turn(gate);
+        assert_swallowed(&store);
+
+        // ② 录音中附着 Agent24（附着作废本地待确认）
+        drop_pending("下一段");
+        run_command_turn(&store, &cfg, "记到钩子 买牛奶", HASH);
+        let press = gate_snapshot();
+        let fake = Arc::new(host::FakeHost::new());
+        host::attach(fake.clone());
+        assert!(!has_pending());
+        turn(release_gate(press));
+        assert_swallowed(&store);
+        assert!(events_of(&fake, "transcript").is_empty(), "口令不发宿主");
+        assert!(events_of(&fake, "confirm_reply").is_empty());
+        host::detach(&cfg);
+
+        assert_eq!(calls.get(), 0, "待确认已经不在：不验证");
+        assert_eq!(hits_after_settle(&hits), 0);
+    }
+
+    /// grok 复核：第三段录完、算向量期间点了「删除声纹」——这次录入作废，不把档案写回去。
+    #[test]
+    fn deleting_the_voiceprint_mid_enroll_is_not_undone_by_the_save() {
+        struct DeleteWhileEmbedding(std::path::PathBuf);
+        impl voiceprint::verify::VoiceScorer for DeleteWhileEmbedding {
+            fn embed(&self, _: &[f32]) -> Result<Vec<f32>> {
+                // 菜单「删除声纹」走的同一个入口
+                voiceprint::session::cancel_and(|| voiceprint::profile::delete(&self.0).unwrap());
+                Ok(vec![1.0; voiceprint::embed::EMBED_DIM])
+            }
+        }
+        struct Plain;
+        impl voiceprint::verify::VoiceScorer for Plain {
+            fn embed(&self, _: &[f32]) -> Result<Vec<f32>> {
+                Ok(vec![1.0; voiceprint::embed::EMBED_DIM])
+            }
+        }
+        let _s = voiceprint::session::test_guard();
+        test_seams::reset();
+        let root = testutil::tmpdir("agentear-vp-enroll");
+        let cfg = config::Config::default();
+        let samples = vec![vec![0.0f32; 16_000]; voiceprint::profile::MIN_SAMPLES];
+        let path = voiceprint::profile::path_of(&root);
+
+        voiceprint::session::start_enroll();
+        let (_, gen) = voiceprint::session::current();
+        let _ = voiceprint::session::take_collected(gen);
+        finalize_enroll(&cfg, &root, &Plain, gen, &samples);
+        assert!(path.exists(), "对照：没删除时照常落盘");
+
+        voiceprint::session::start_enroll();
+        let (_, gen) = voiceprint::session::current();
+        let _ = voiceprint::session::take_collected(gen);
+        finalize_enroll(&cfg, &root, &DeleteWhileEmbedding(root.clone()), gen, &samples);
+        assert!(!path.exists(), "删除之后不许被这次录入写回去");
+        assert!(test_seams::notices().iter().any(|n| n.contains("作废")));
+    }
+
+    /// N2：启动日志里那份配置不带口令规则原文。
+    #[test]
+    fn startup_config_log_redacts_the_rule() {
+        let mut cfg = config::Config {
+            voiceprint_rule: Some("木头做的物体 + 两位数字".into()),
+            ..config::Config::default()
+        };
+        let line = format!("{:?}", config_for_log(&cfg));
+        assert!(!line.contains("木头做的物体"), "规则原文进了日志: {line}");
+        assert!(line.contains("已设置"));
+        cfg.voiceprint_rule = None;
+        assert!(format!("{:?}", config_for_log(&cfg)).contains("voiceprint_rule: None"));
     }
 
     /// 本机计数监听：每个连进来的 TCP 连接 +1（http_post 一旦被本地执行就会连过来）。

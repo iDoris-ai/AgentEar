@@ -1483,6 +1483,9 @@ pub fn attach(link: Arc<dyn HostLink>) {
     *STATE.lock().unwrap_or_else(|p| p.into_inner()) = AttachState::Attached;
     crate::tray::set_host_disconnected(false);
     *AWAITING.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    // 附着之后确认归宿主（B8）：独立模式时留下的本地待确认一并作废，
+    // 否则附着后一次短按 / 一句口令会把它在本地执行掉（#164 评审 B1）。
+    crate::drop_pending("附着到 Agent24：确认归宿主，本地待确认作废");
 }
 
 /// 与宿主断开。返回断开后的状态（按 B5）。

@@ -17,6 +17,7 @@ pub mod numerals;
 pub mod profile;
 pub mod replay;
 pub mod rule;
+pub mod session;
 pub mod template;
 pub mod verify;
 pub mod wav;

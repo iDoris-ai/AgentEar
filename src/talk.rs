@@ -2435,6 +2435,12 @@ pub fn notice_if_sidecars_down(cfg: &crate::config::Config, lang: TalkLang) {
         }
         *last = Some((key.clone(), now));
     }
+    // 测试里绝不真出声：接线测试会走对话模式，边车不在时会落到这里，
+    // 2026-12-16 变异测试反复跑，在 jason 机器上一遍遍念这句。
+    if cfg!(test) {
+        log::warn!("{key} 边车不可用（测试环境，不念）");
+        return;
+    }
     log::warn!("{key} 边车不可用：用 say 念一句提示");
     let spoken = SayTts::new(15)
         .synthesize(unavailable_notice(lang), lang)
