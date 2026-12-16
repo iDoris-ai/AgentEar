@@ -3128,12 +3128,47 @@ pub(crate) fn speak_notice(cfg: &config::Config, text: &str) {
         let engines = talk::Engines::from_config(cfg);
         let lang = cfg.talk_lang;
         let line = text.to_string();
-        std::thread::spawn(move || {
-            if let Err(e) = talk::speak(&engines, &line, lang) {
-                log::info!("提示没念出来（没有可用 TTS，已打印到日志）: {e:#}");
-            }
-        });
+        std::thread::spawn(move || speak_prompt(engines, &line, lang));
     }
+}
+
+/// 声纹提示念出来：先用配置的 TTS（默认 VoxCPM2 边车）；它不可用（边车没起）就依次换
+/// MeloTTS（装了的话）和 macOS `say`。jason 2026-12-16 真机：VoxCPM2 边车没跑时
+/// 「验证一次」的提示和结果全都没声音，看起来像没反应——其实验证照常做了。
+#[cfg(not(test))]
+fn speak_prompt(mut engines: talk::Engines, line: &str, lang: talk::TalkLang) {
+    let mut fallbacks: Vec<std::sync::Arc<dyn talk::TtsEngine>> = Vec::new();
+    if let Some(m) = melo::MeloTts::installed() {
+        fallbacks.push(std::sync::Arc::new(m));
+    }
+    fallbacks.push(std::sync::Arc::new(talk::SayTts::new(30)));
+    speak_with_fallbacks(&mut engines, fallbacks, |e| talk::speak(e, line, lang).map(|_| ()));
+}
+
+/// 先用 `engines` 现有的 TTS 念；失败就按顺序换 `fallbacks` 里的引擎再试，第一个成功就停。
+/// 返回最后用上的引擎名（全失败返回 `None`）。
+fn speak_with_fallbacks(
+    engines: &mut talk::Engines,
+    fallbacks: Vec<std::sync::Arc<dyn talk::TtsEngine>>,
+    mut speak: impl FnMut(&talk::Engines) -> anyhow::Result<()>,
+) -> Option<&'static str> {
+    let first = match speak(engines) {
+        Ok(()) => return Some(engines.tts.name()),
+        Err(e) => e,
+    };
+    for tts in fallbacks {
+        let name = tts.name();
+        engines.tts = tts;
+        match speak(engines) {
+            Ok(()) => {
+                log::info!("提示改用 {name} 念出（配置的 TTS 不可用：{first:#}）");
+                return Some(name);
+            }
+            Err(e) => log::info!("提示用 {name} 也没念出来：{e:#}"),
+        }
+    }
+    log::info!("提示没念出来（没有可用 TTS，已打印到日志）: {first:#}");
+    None
 }
 
 /// 念一句提示，**念完**自动开麦（声纹三个场景：录入 / 验证一次 / 口令确认）。
@@ -3166,9 +3201,7 @@ pub(crate) fn speak_then_listen(cfg: &config::Config, text: &str, purpose: voice
             voiceprint::automic::prompt_then_post(
                 || {
                     let epoch = talk::stop_epoch();
-                    if let Err(e) = talk::speak(&engines, &line, lang) {
-                        log::info!("提示没念出来（没有可用 TTS，已打印到日志）: {e:#}");
-                    }
+                    speak_prompt(engines, &line, lang);
                     let untouched = talk::stop_epoch() == epoch;
                     if !untouched {
                         log::info!("提示被按键打断：用户自己在说，不再自动开麦");
@@ -6455,5 +6488,62 @@ mod early_cli_tests {
     fn flags_before_mas_probe_run_are_still_checked() {
         assert_eq!(early_cli(&a(&["agentear", "--bogus", "--mas-probe-run", "/bin/x"])), Some(2));
         assert_eq!(early_cli(&a(&["agentear", "--version", "--mas-probe-run", "/bin/x"])), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod prompt_fallback_tests {
+    use super::*;
+
+    struct Fake(&'static str);
+    impl talk::TtsEngine for Fake {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+        fn synthesize(&self, _text: &str, _lang: talk::TalkLang) -> anyhow::Result<Vec<u8>> {
+            anyhow::bail!("fake")
+        }
+    }
+
+    fn engines_with(name: &'static str) -> talk::Engines {
+        let mut e = talk::Engines::from_config(&config::Config::default());
+        e.tts = std::sync::Arc::new(Fake(name));
+        e
+    }
+
+    fn fallbacks() -> Vec<std::sync::Arc<dyn talk::TtsEngine>> {
+        vec![std::sync::Arc::new(Fake("melo")), std::sync::Arc::new(Fake("say"))]
+    }
+
+    /// 配置的 TTS（VoxCPM2 边车）没起时，提示改用 MeloTTS 念；两者都不行才轮到 say。
+    #[test]
+    fn prompt_falls_back_in_order_and_stops_at_the_first_that_works() {
+        let mut tried = Vec::new();
+        let mut e = engines_with("http");
+        let used = speak_with_fallbacks(&mut e, fallbacks(), |e| {
+            tried.push(e.tts.name());
+            if e.tts.name() == "melo" { Ok(()) } else { anyhow::bail!("down") }
+        });
+        assert_eq!(used, Some("melo"));
+        assert_eq!(tried, ["http", "melo"]);
+
+        let mut tried = Vec::new();
+        let mut e = engines_with("http");
+        let used = speak_with_fallbacks(&mut e, fallbacks(), |e| {
+            tried.push(e.tts.name());
+            if e.tts.name() == "say" { Ok(()) } else { anyhow::bail!("down") }
+        });
+        assert_eq!(used, Some("say"));
+        assert_eq!(tried, ["http", "melo", "say"]);
+    }
+
+    #[test]
+    fn configured_tts_working_means_no_fallback_and_all_failing_returns_none() {
+        let mut tried = Vec::new();
+        let mut e = engines_with("http");
+        assert_eq!(speak_with_fallbacks(&mut e, fallbacks(), |e| { tried.push(e.tts.name()); Ok(()) }), Some("http"));
+        assert_eq!(tried, ["http"]);
+        let mut e = engines_with("http");
+        assert_eq!(speak_with_fallbacks(&mut e, fallbacks(), |_| anyhow::bail!("down")), None);
     }
 }
