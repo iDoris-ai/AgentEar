@@ -1654,6 +1654,8 @@ static SPAWNED_PIDS: [std::sync::atomic::AtomicI32; 4] = [
 /// 不这么做的话，`Ctrl+C` / `kill` 退出时那两个进程（常驻约 4 GB）会活下来——
 /// 菜单 Quit 那条路会收，但信号那条路不走它。
 pub fn kill_spawned_pids_from_signal() {
+    // 播报引擎 MeloTTS 的合成子进程（同样只做 kill(2)）。
+    crate::melo::kill_synth_from_signal();
     for slot in SPAWNED_PIDS.iter() {
         let pid = slot.load(std::sync::atomic::Ordering::SeqCst);
         if pid > 0 {
@@ -2512,6 +2514,8 @@ fn startup_hint(name: &str) -> &'static str {
 /// 为什么不留在后台：它们常驻 2.5 GB + 1.6 GB。AgentEar 退出了还占着 4 GB，
 /// 用户只能去活动监视器里找——这是不能留的。
 pub fn shutdown_spawned() {
+    // 播报引擎 MeloTTS 正在合成的子进程也收掉（菜单退出 / 重启都走这里）。
+    crate::melo::kill_synth_from_signal();
     let kids: Vec<(&'static str, std::process::Child)> = {
         let mut guard = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *guard)

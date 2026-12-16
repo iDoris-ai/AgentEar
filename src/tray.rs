@@ -281,6 +281,9 @@ const TAG_VP_VERIFY: isize = TAG_VP_BASE + 1;
 const TAG_VP_RULE: isize = TAG_VP_BASE + 2;
 const TAG_VP_CONFIRM: isize = TAG_VP_BASE + 3;
 const TAG_VP_DELETE: isize = TAG_VP_BASE + 4;
+/// 设置窗口「播报声音」下拉框：`+0` MeloTTS，`+1` VoxCPM2。
+/// ⚠️ 必须 < `TAG_DEVICE_BASE`（1000），否则会被设备区吞掉。
+const TAG_BRIEFING_TTS_BASE: isize = 990;
 /// `+0` 是「系统默认」，`+1..` 对应 `DEVICE_SNAPSHOT` 的下标。
 const TAG_DEVICE_BASE: isize = 1000;
 
@@ -1257,7 +1260,12 @@ fn choose_recognition(want_thai: bool) {
 
 fn handle(tag: isize, mtm: MainThreadMarker) {
     // Qwen3 相关的 tag 先处理：900/950 段落在音色（800 + 下标）的理论范围里。
-    if handle_qwen3(tag) || handle_a24(tag) || handle_sv_pair(tag) || handle_thai_retry(tag) {
+    if handle_qwen3(tag)
+        || handle_a24(tag)
+        || handle_sv_pair(tag)
+        || handle_thai_retry(tag)
+        || handle_briefing_tts(tag)
+    {
         return;
     }
     // 模式切换单独处理：它的副作用不止改配置（要掐播放、要开关会话）。
@@ -1565,6 +1573,43 @@ fn handle_sv_pair(tag: isize) -> bool {
     true
 }
 
+/// tag → 播报声音引擎。纯函数，测试钉住（tag 反推错了就会写错配置）。
+fn briefing_engine_for_tag(tag: isize) -> Option<config::BriefingEngine> {
+    use config::BriefingEngine as B;
+    match tag - TAG_BRIEFING_TTS_BASE {
+        0 => Some(B::Melo),
+        1 => Some(B::VoxCpm2),
+        _ => None,
+    }
+}
+
+/// 播报引擎 → 下拉框下标。纯函数，测试钉住。
+fn briefing_popup_index(engine: config::BriefingEngine) -> usize {
+    use config::BriefingEngine as B;
+    match engine {
+        B::Melo => 0,
+        B::VoxCpm2 => 1,
+    }
+}
+
+/// 设置窗口「播报声音」下拉框：选择**立刻写配置**（不等下载）；
+/// 选了 MeloTTS 且本机没装就调 `melo::fetch_async()` 开始后台下载——
+/// 下载期间播报自动退回 VoxCPM2 是引擎那边的行为，UI 只负责显示状态。
+fn handle_briefing_tts(tag: isize) -> bool {
+    let Some(engine) = briefing_engine_for_tag(tag) else {
+        return false;
+    };
+    let is_melo = matches!(engine, config::BriefingEngine::Melo);
+    config::update(|c| c.briefing_tts_engine = engine);
+    log::info!("播报声音改为 {engine:?}（下次播报生效）");
+    if is_melo && !crate::melo::installed() {
+        log::info!("MeloTTS 未安装，开始后台下载（约 200 MB）");
+        crate::melo::fetch_async();
+    }
+    refresh_briefing_row(config::get().ui_lang);
+    true
+}
+
 /// tag → 音色下标。只认 `800..900`，别的区间（900 引擎 / 950 下载 / 1000 设备）一律不是音色。
 fn voice_index_for_tag(tag: isize) -> Option<usize> {
     (TAG_VOICE_BASE..TAG_VOICE_BASE + VOICE_TAG_SPAN as isize)
@@ -1622,6 +1667,9 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     /// 设置窗口里泰语模型那一行（状态 + 下载/重试）。
     static THAI_ROW: std::cell::RefCell<Option<(Retained<NSTextField>, Retained<NSButton>)>> =
+        const { std::cell::RefCell::new(None) };
+    /// 设置窗口「播报声音」那一行（下拉框 + MeloTTS 安装状态），同样由 0.5 s 定时器活刷新。
+    static BRIEFING_ROW: std::cell::RefCell<Option<(Retained<NSPopUpButton>, Retained<NSTextField>)>> =
         const { std::cell::RefCell::new(None) };
     /// 这次设置窗口内容是用哪种界面语言画的。和配置不一致时整页重画。
     static SETTINGS_BUILT_LANG: Cell<Option<Lang>> = const { Cell::new(None) };
@@ -2223,6 +2271,25 @@ fn build_settings_content(
     }
     if !MAS {
     {
+        // 播报声音（Agent24 简报/提醒的 TTS）：标题 + 下拉框一行，MeloTTS 安装状态一行。
+        // 整行放，不挤进上面的两列——两列已经排满（语音识别 / 保留期）。
+        let row_y = next_row();
+        content.addSubview(&settings_caption(
+            mtm,
+            i18n::t(lang, Key::BriefingVoiceSection),
+            row_y,
+        ));
+        let popup = briefing_tts_popup(mtm, &target, row_y);
+        content.addSubview(&popup);
+        let row_y = next_row();
+        let label = info_label(mtm, "", row_y);
+        content.addSubview(&label);
+        BRIEFING_ROW.with(|r| *r.borrow_mut() = Some((popup, label)));
+        refresh_briefing_row(lang);
+    }
+    }
+    if !MAS {
+    {
         // Agent24 附着（T6.1.2）：状态 + 一个按钮（没配对 = 连接；配对了 = 断开）。
         let y = next_row();
         let label = info_label(mtm, "", y);
@@ -2313,6 +2380,41 @@ fn asr_engine_popup(
         popup.setAction(Some(sel!(onPopup:)));
     }
     popup
+}
+
+/// 「播报声音」下拉框：MeloTTS 女声 / VoxCPM2。
+/// 条目标题和选中项在 `refresh_briefing_row` 里刷（配置和下载状态会变）。
+fn briefing_tts_popup(mtm: MainThreadMarker, target: &MenuTarget, y: f64) -> Retained<NSPopUpButton> {
+    let popup = popup_on_row(mtm, y);
+    let menu = NSMenu::init(NSMenu::alloc(mtm));
+    menu.addItem(&empty_menu_item(mtm, TAG_BRIEFING_TTS_BASE));
+    menu.addItem(&empty_menu_item(mtm, TAG_BRIEFING_TTS_BASE + 1));
+    popup.setMenu(Some(&menu));
+    wire_popup(&popup, target);
+    popup
+}
+
+/// 刷新设置窗口「播报声音」那一行：下拉框标题和选中项 + MeloTTS 安装状态。
+/// 窗口没打开时什么也不做。
+fn refresh_briefing_row(lang: Lang) {
+    BRIEFING_ROW.with(|r| {
+        let r = r.borrow();
+        let Some((popup, label)) = r.as_ref() else { return };
+        let cfg = config::get();
+        if let Some(menu) = popup.menu() {
+            if let Some(it) = menu.itemAtIndex(0) {
+                it.setTitle(&NSString::from_str(i18n::t(lang, Key::BriefingVoiceMelo)));
+            }
+            if let Some(it) = menu.itemAtIndex(1) {
+                it.setTitle(&NSString::from_str(i18n::t(lang, Key::BriefingVoiceVoxCpm2)));
+            }
+        }
+        popup.selectItemAtIndex(briefing_popup_index(cfg.briefing_tts_engine) as isize);
+        label.setStringValue(&NSString::from_str(&i18n::briefing_melo_status(
+            lang,
+            crate::melo::progress(),
+        )));
+    });
 }
 
 /// 下拉框该选中哪一项：正在为某一档下载（用户选了它）时显示那一档，
@@ -2527,6 +2629,7 @@ pub fn install(mtm: MainThreadMarker) -> Option<Tray> {
                         refresh_a24_row(lang);
                         refresh_sv_row(lang);
                         refresh_thai_settings(lang);
+                        refresh_briefing_row(lang);
                     }
                 }
                 if let Some(button) = item_for_timer.button(mtm) {
@@ -2557,13 +2660,13 @@ fn settings_row_count() -> usize {
     // + 开机启动、录音提示音、录音上限、术语纠错
     // + 边车 + SenseVoice
     // + 语音识别/保留期的标题行和控件行
-    // + 每个 Qwen3 一行 + Agent24
+    // + 每个 Qwen3 一行 + 播报声音两行（下拉框 + 状态）+ Agent24
     // + 底部按钮两行
     if MAS {
         // 界面语言 + 提示音 + 录音上限 + 保留期两行 + 底部按钮两行
         return 1 + 1 + 1 + 2 + 2;
     }
-    3 + 4 + 1 + 1 + 2 + crate::qwen3::Qwen3Model::ALL.len() + 1 + 2
+    3 + 4 + 1 + 1 + 2 + crate::qwen3::Qwen3Model::ALL.len() + 2 + 1 + 2
 }
 
 #[cfg(test)]
@@ -2593,12 +2696,29 @@ mod tests {
         assert!(x1 + w1 <= SETTINGS_WIDTH - MARGIN + 0.01);
     }
 
-    /// 比 v0.28.1 多一行录音上限。少算一行会把底部按钮裁出窗口。
+    /// 比 v0.28.1 多一行录音上限、两行播报声音。少算一行会把底部按钮裁出窗口。
     #[cfg(not(feature = "app-store"))]
     #[test]
     fn settings_window_counts_the_record_limit_row() {
         let v0281 = 3 + 3 + 1 + 1 + 2 + crate::qwen3::Qwen3Model::ALL.len() + 1 + 2;
-        assert_eq!(settings_row_count(), v0281 + 1);
+        assert_eq!(settings_row_count(), v0281 + 1 + 2);
+    }
+
+    /// 「播报声音」下拉框的 tag ↔ 引擎反推：点哪一项就写哪个配置，
+    /// 且 tag 不越界、不落进音色/设备/引擎区间。
+    #[test]
+    fn briefing_tts_tags_map_to_the_right_engine() {
+        use config::BriefingEngine as B;
+        assert_eq!(briefing_engine_for_tag(TAG_BRIEFING_TTS_BASE), Some(B::Melo));
+        assert_eq!(briefing_engine_for_tag(TAG_BRIEFING_TTS_BASE + 1), Some(B::VoxCpm2));
+        assert_eq!(briefing_engine_for_tag(TAG_BRIEFING_TTS_BASE + 2), None);
+        assert_eq!(briefing_engine_for_tag(TAG_BRIEFING_TTS_BASE - 1), None);
+        assert_eq!(briefing_popup_index(B::Melo), 0);
+        assert_eq!(briefing_popup_index(B::VoxCpm2), 1);
+        assert_eq!(voice_index_for_tag(TAG_BRIEFING_TTS_BASE), None);
+        assert_eq!(voice_index_for_tag(TAG_BRIEFING_TTS_BASE + 1), None);
+        assert_eq!(qwen3_model_for_tag(TAG_BRIEFING_TTS_BASE, TAG_QWEN3_DL_BASE), None);
+        assert_eq!(qwen3_model_for_tag(TAG_BRIEFING_TTS_BASE, TAG_ASR_ENGINE_BASE + 1), None);
     }
 
     /// MAS 子集的设置窗口：界面语言 + 提示音 + 录音上限 + 保留期两行 + 底部两行。

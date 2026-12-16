@@ -1763,3 +1763,64 @@ fn speak_tone_enum_in_the_contract_matches_the_tone_menu() {
     let menu: Vec<String> = crate::talk::TONE_OPTIONS.iter().map(|o| o.0.to_string()).collect();
     assert_eq!(enum_keys, menu, "改语气表就要同时改契约里 speak.tone 的枚举");
 }
+
+// ---------------------------------------------------------------- 播报引擎选择
+
+/// 宿主播报选引擎的完整真值表：泰语一律 VoxCPM2；配置 voxcpm2 一律 VoxCPM2；
+/// 配置 melo 时装了走 MeloTTS、没装后台下载 + 这一次 VoxCPM2。
+#[test]
+fn briefing_route_truth_table() {
+    use crate::config::BriefingEngine as E;
+    use BriefingRoute as R;
+    let table = [
+        (E::Melo, true, TalkLang::Zh, R::Melo),
+        (E::Melo, true, TalkLang::En, R::Melo),
+        (E::Melo, true, TalkLang::Th, R::Voxcpm),
+        (E::Melo, false, TalkLang::Zh, R::VoxcpmFetchMelo),
+        (E::Melo, false, TalkLang::En, R::VoxcpmFetchMelo),
+        (E::Melo, false, TalkLang::Th, R::Voxcpm),
+        (E::VoxCpm2, true, TalkLang::Zh, R::Voxcpm),
+        (E::VoxCpm2, true, TalkLang::En, R::Voxcpm),
+        (E::VoxCpm2, true, TalkLang::Th, R::Voxcpm),
+        (E::VoxCpm2, false, TalkLang::Zh, R::Voxcpm),
+        (E::VoxCpm2, false, TalkLang::En, R::Voxcpm),
+        (E::VoxCpm2, false, TalkLang::Th, R::Voxcpm),
+    ];
+    for (engine, installed, lang, want) in table {
+        assert_eq!(briefing_route(engine, installed, lang), want, "{engine:?} installed={installed} {lang:?}");
+    }
+}
+
+/// speak 的 BCP-47 → 通话语言：只认 en-US / th-TH，其余按中文。
+#[test]
+fn speak_lang_maps_bcp47() {
+    let mk = |lang: &str| SpeakCmd {
+        command_id: "c".into(),
+        text: "t".into(),
+        lang: lang.into(),
+        voice: None,
+        style: None,
+        tone: None,
+        rate: None,
+    };
+    assert_eq!(speak_lang(&mk("zh-CN")), TalkLang::Zh);
+    assert_eq!(speak_lang(&mk("en-US")), TalkLang::En);
+    assert_eq!(speak_lang(&mk("th-TH")), TalkLang::Th);
+}
+
+/// MeloTTS 播报结果映射：合成期间收到停止（sherpa 被掐、返回 Stopped）或合成完已停止没开播
+/// → Interrupted，不报 Completed；被按键打断 → Interrupted；其余成功 / 失败照常。
+#[test]
+fn melo_outcome_reports_stop_as_interrupted() {
+    let ok: Result<Duration> = Ok(Duration::from_secs(2));
+    let zero: Result<Duration> = Ok(Duration::ZERO);
+    let killed: Result<Duration> = Err(anyhow::Error::new(crate::melo::Stopped));
+    let failed: Result<Duration> = Err(anyhow::anyhow!("boom"));
+    assert_eq!(melo_outcome(&ok, false, false), PlayOutcome::Completed);
+    assert_eq!(melo_outcome(&zero, true, false), PlayOutcome::Interrupted, "合成完已停止、没开播");
+    assert_eq!(melo_outcome(&ok, false, true), PlayOutcome::Interrupted, "播放中被按键打断");
+    assert_eq!(melo_outcome(&killed, true, false), PlayOutcome::Interrupted, "合成中被掐");
+    assert_eq!(melo_outcome(&killed, false, false), PlayOutcome::Interrupted);
+    assert_eq!(melo_outcome(&failed, false, false), PlayOutcome::Failed("tts_unavailable"));
+    assert_eq!(melo_outcome(&failed, true, false), PlayOutcome::Interrupted);
+}

@@ -781,10 +781,10 @@ pub(crate) fn has_quarantine(p: &Path) -> bool {
 /// 开始「下载」（在沙箱里失败，重试 5 次、约 2 分钟后报
 /// `failedToDownload … Operation not permitted`）；只禁 TCP 时直接用缓存，3.4 s 出结果。
 /// Hugging Face 的下载走 HTTPS/TCP，禁 TCP 已经挡住了「静默去下模型」这件事。
-const SANDBOX_PROFILE: &str = "(version 1)(allow default)\
+pub(crate) const SANDBOX_PROFILE: &str = "(version 1)(allow default)\
 (deny network-outbound (remote tcp \"*:*\"))\
 (allow network-outbound (remote unix-socket))";
-const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+pub(crate) const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
 /// 造一个跑 speech 的命令：断网沙箱 + 指向我们自己的模型目录。
 pub fn speech_command(bin: &Path) -> Command {
