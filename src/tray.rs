@@ -258,6 +258,11 @@ const TAG_QWEN3_RESIDENT: isize = 12;
 const TAG_A24_PAIR: isize = 13;
 const TAG_A24_UNPAIR: isize = 14;
 const TAG_RESUME_STANDALONE: isize = 15;
+/// 自更新：「检查更新」与「更新到 vX.Y.Z」（`update.rs`；App Store 版没有）。
+#[cfg_attr(feature = "app-store", allow(dead_code))]
+const TAG_UPDATE_CHECK: isize = 16;
+#[cfg_attr(feature = "app-store", allow(dead_code))]
+const TAG_UPDATE_INSTALL: isize = 17;
 /// 设置窗口「语音识别」下拉框：`+0` SenseVoice，`+1` / `+2` = `Qwen3Model::ALL` 的下标 + 1。
 /// ⚠️ 必须 < `TAG_DEVICE_BASE`（1000）——`handle` 里 `t >= TAG_DEVICE_BASE` 会吞掉一切更大的 tag。
 const TAG_ASR_ENGINE_BASE: isize = 900;
@@ -299,6 +304,18 @@ const RETENTION_CHOICES: [(u32, Key); 4] = [
 
 pub fn set(s: Status) {
     STATUS.store(s as u8, Ordering::Relaxed);
+}
+
+/// 正在录音（自更新换包前要先正常停掉）。
+#[cfg_attr(feature = "app-store", allow(dead_code))]
+pub fn is_recording() -> bool {
+    STATUS.load(Ordering::Relaxed) == Status::Recording as u8
+}
+
+/// 正在录音或转写（自更新换包前要等它结束）。
+#[cfg_attr(feature = "app-store", allow(dead_code))]
+pub fn is_busy() -> bool {
+    STATUS.load(Ordering::Relaxed) != Status::Idle as u8
 }
 
 pub fn set_secs(v: u32) {
@@ -394,6 +411,8 @@ fn title(lang: Lang) -> String {
     } else {
         base
     };
+    // **新版本标记**：只在知道有新版时出现（`update.rs`），点开菜单就有「更新到 vX.Y.Z」。
+    let base = format!("{base}{}", update_marker(update_available()));
     // **声纹意图标记**：录入 / 验证一次进行中加 🔐，完成或作废后去掉
     // （`voiceprint::session` 在意图状态变化时调 `set_vp_intent`）。
     // 放在最后：它有 5 分钟时限，和待确认一样是「有事在等你」的标志。
@@ -404,6 +423,27 @@ fn title(lang: Lang) -> String {
         format!("{}🔐", pending_marked(base))
     } else {
         pending_marked(base)
+    }
+}
+
+/// 有没有已知的新版本。App Store 版由 App Store 管更新，恒为 false。
+fn update_available() -> bool {
+    #[cfg(not(feature = "app-store"))]
+    {
+        crate::update::has_newer()
+    }
+    #[cfg(feature = "app-store")]
+    {
+        false
+    }
+}
+
+/// 菜单栏标题里的新版本标记。纯函数。
+fn update_marker(available: bool) -> &'static str {
+    if available {
+        "⬆"
+    } else {
+        ""
     }
 }
 
@@ -938,8 +978,64 @@ fn populate(menu: &NSMenu, mtm: MainThreadMarker, target: &MenuTarget) {
         false,
     ));
 
+    // —— 自更新（`update.rs`）：有新版时多一项「更新到 vX.Y.Z」，另有「检查更新」随时可点 ——
+    #[cfg(not(feature = "app-store"))]
+    {
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        for (title, tag) in update_menu_entries(
+            lang,
+            &crate::update::snapshot(),
+            matches!(crate::update::current_capability(), crate::update::Capability::Possible(_)),
+        ) {
+            menu.addItem(&item(mtm, target, &title, tag, false));
+        }
+    }
+
     menu.addItem(&NSMenuItem::separatorItem(mtm));
     menu.addItem(&item(mtm, target, i18n::t(lang, Key::Quit), TAG_QUIT, false));
+}
+
+/// 自更新菜单的纯内容：`(标题, tag)`，`tag < 0` = 不可点（检查中 / 安装中）。
+#[cfg(not(feature = "app-store"))]
+fn update_menu_entries(lang: Lang, snap: &crate::update::Snapshot, can_self_update: bool) -> Vec<(String, isize)> {
+    use crate::update::Phase as P;
+    let mut v = Vec::new();
+    if let Some(rel) = &snap.release {
+        let tag = if snap.phase == P::Installing { -1 } else { TAG_UPDATE_INSTALL };
+        let mut title = i18n::update_install_item(lang, &snap.phase, &rel.version, can_self_update);
+        if can_self_update && crate::update::needs_relogin_hint() {
+            title.push_str(i18n::update_relogin_hint(lang));
+        }
+        v.push((title, tag));
+    }
+    let busy = matches!(snap.phase, P::Checking | P::Installing);
+    v.push((
+        i18n::update_check_item(lang, &snap.phase, crate::update::current_version()),
+        if busy { -1 } else { TAG_UPDATE_CHECK },
+    ));
+    v
+}
+
+/// 自更新的两个菜单项。返回 `false` 表示不是它的。
+fn handle_update(tag: isize) -> bool {
+    #[cfg(not(feature = "app-store"))]
+    {
+        match tag {
+            TAG_UPDATE_CHECK => {
+                log::info!("更新：手动检查");
+                crate::update::check_async();
+                return true;
+            }
+            // 不能就地更新时 install_async 自己打开 release 网页
+            TAG_UPDATE_INSTALL => {
+                crate::update::install_async();
+                return true;
+            }
+            _ => {}
+        }
+    }
+    let _ = tag;
+    false
 }
 
 /// 模式子菜单的**纯**内容：`(标题, tag, 是否勾选)`。
@@ -1280,6 +1376,7 @@ fn handle(tag: isize, mtm: MainThreadMarker) {
         || handle_thai_retry(tag)
         || handle_briefing_tts(tag)
         || handle_melo_dl(tag)
+        || handle_update(tag)
     {
         return;
     }
@@ -2835,6 +2932,46 @@ mod tests {
     }
 
     /// **点哪一项就切到哪个模式**——这是这次菜单唯一不能靠人眼看出来的错法。
+    #[test]
+    fn update_marker_only_shows_when_a_newer_version_is_known() {
+        assert_eq!(update_marker(true), "⬆");
+        assert_eq!(update_marker(false), "");
+    }
+
+    #[cfg(not(feature = "app-store"))]
+    #[test]
+    fn update_menu_shows_install_only_with_a_release_and_disables_while_busy() {
+        use crate::update::{Phase as P, Release, Snapshot};
+        let rel = Release { version: "0.34.0".into(), asset: Err("x".into()) };
+        let idle = Snapshot { phase: P::Idle, release: None };
+        let e = update_menu_entries(Lang::Zh, &idle, true);
+        assert_eq!(e.len(), 1, "没新版只有「检查更新」");
+        assert_eq!(e[0].1, TAG_UPDATE_CHECK);
+        let avail = Snapshot { phase: P::Available, release: Some(rel.clone()) };
+        let e = update_menu_entries(Lang::Zh, &avail, true);
+        assert_eq!(e.iter().map(|x| x.1).collect::<Vec<_>>(), vec![TAG_UPDATE_INSTALL, TAG_UPDATE_CHECK]);
+        assert!(e[0].0.contains("v0.34.0"));
+        let inst = Snapshot { phase: P::Installing, release: Some(rel) };
+        let e = update_menu_entries(Lang::Zh, &inst, true);
+        assert!(e.iter().all(|x| x.1 < 0), "安装中两项都不可点：{e:?}");
+        let checking = Snapshot { phase: P::Checking, release: None };
+        assert_eq!(update_menu_entries(Lang::En, &checking, true)[0].1, -1);
+    }
+
+    #[test]
+    fn update_tags_do_not_collide_with_other_items() {
+        for t in [TAG_UPDATE_CHECK, TAG_UPDATE_INSTALL] {
+            assert!(t < TAG_TRIGGER_BASE);
+            assert!(mode_for_tag(t).is_none() && translate_for_tag(t).is_none());
+        }
+        let fixed = [
+            TAG_TOGGLE, TAG_AUTO_PASTE, TAG_OPEN_DATA, TAG_OPEN_LOG, TAG_QUIT, TAG_CORRECT_TERMS,
+            TAG_OPEN_TERMS, TAG_START_SIDECAR, TAG_OPEN_COMMANDS, TAG_OPEN_SETTINGS, TAG_LAUNCH_AT_LOGIN,
+            TAG_RECORD_CUE, TAG_QWEN3_RESIDENT, TAG_A24_PAIR, TAG_A24_UNPAIR, TAG_RESUME_STANDALONE,
+        ];
+        assert!(!fixed.contains(&TAG_UPDATE_CHECK) && !fixed.contains(&TAG_UPDATE_INSTALL));
+    }
+
     #[test]
     fn mode_menu_tag_roundtrips_to_the_right_mode() {
         for mode in TalkMode::ALL.iter().copied() {

@@ -636,6 +636,93 @@ fn fail_reason(lang: Lang, f: crate::download::Fail) -> &'static str {
     }
 }
 
+// —— 自更新菜单（`update.rs`）。App Store 版整个功能编译掉，这几条一起去掉。 ——
+
+/// 菜单「检查更新」那一项，标题带上一次手动检查的结果。
+#[cfg(not(feature = "app-store"))]
+pub fn update_check_item(lang: Lang, phase: &crate::update::Phase, current: &str) -> String {
+    use crate::update::Phase as P;
+    match phase {
+        P::Checking => pick(lang, "Checking for Updates…", "正在检查更新…", "กำลังตรวจหาอัปเดต…").to_string(),
+        P::UpToDate => match lang {
+            Lang::En => format!("Up to Date (v{current})"),
+            Lang::Zh => format!("已是最新（v{current}）"),
+            Lang::Th => format!("เป็นเวอร์ชันล่าสุดแล้ว (v{current})"),
+        },
+        P::CheckFailed => pick(
+            lang,
+            "Check for Updates (last check failed, click to retry)",
+            "检查更新（上次没查到，点此重试）",
+            "ตรวจหาอัปเดต (ครั้งก่อนล้มเหลว แตะเพื่อลองใหม่)",
+        )
+        .to_string(),
+        P::Idle | P::Available | P::Installing | P::Failed(_) => {
+            pick(lang, "Check for Updates", "检查更新", "ตรวจหาอัปเดต").to_string()
+        }
+    }
+}
+
+/// 菜单「更新到 vX.Y.Z」那一项。`can_self_update = false` 时点了只打开下载页。
+#[cfg(not(feature = "app-store"))]
+pub fn update_install_item(lang: Lang, phase: &crate::update::Phase, version: &str, can_self_update: bool) -> String {
+    use crate::update::Phase as P;
+    match phase {
+        P::Installing => match lang {
+            Lang::En => format!("Updating to v{version}…"),
+            Lang::Zh => format!("正在更新到 v{version}…"),
+            Lang::Th => format!("กำลังอัปเดตเป็น v{version}…"),
+        },
+        P::Failed(why) => {
+            let r = update_fail_reason(lang, *why);
+            match lang {
+                Lang::En => format!("Update failed ({r}) — retry v{version}"),
+                Lang::Zh => format!("更新失败（{r}），点此重试 v{version}"),
+                Lang::Th => format!("อัปเดตล้มเหลว ({r}) — ลองใหม่ v{version}"),
+            }
+        }
+        _ if !can_self_update => match lang {
+            Lang::En => format!("v{version} available (open download page)"),
+            Lang::Zh => format!("有新版本 v{version}（打开下载页）"),
+            Lang::Th => format!("มีเวอร์ชันใหม่ v{version} (เปิดหน้าดาวน์โหลด)"),
+        },
+        _ => match lang {
+            Lang::En => format!("Update to v{version}"),
+            Lang::Zh => format!("更新到 v{version}"),
+            Lang::Th => format!("อัปเดตเป็น v{version}"),
+        },
+    }
+}
+
+/// 当前包不是正式签名时，「更新到 vX」后面追加的提示（TCC 授权要重新勾一次）。
+#[cfg(not(feature = "app-store"))]
+pub fn update_relogin_hint(lang: Lang) -> &'static str {
+    pick(
+        lang,
+        " — re-enable in Accessibility afterwards",
+        "（更新后需到辅助功能里重新勾一次）",
+        " (หลังอัปเดตต้องเปิดสิทธิ์ช่วยการเข้าถึงอีกครั้ง)",
+    )
+}
+
+#[cfg(not(feature = "app-store"))]
+fn update_fail_reason(lang: Lang, f: crate::update::FailReason) -> &'static str {
+    use crate::update::FailReason as F;
+    match f {
+        F::Network => pick(lang, "network", "网络", "เครือข่าย"),
+        F::NoAsset => pick(lang, "no verifiable package", "没有可校验的安装包", "ไม่มีแพ็กเกจที่ตรวจสอบได้"),
+        F::Checksum => pick(lang, "checksum", "校验不符", "ตรวจสอบไม่ผ่าน"),
+        F::Disk => pick(lang, "disk full", "磁盘不足", "พื้นที่ไม่พอ"),
+        F::BadArchive => pick(lang, "bad archive", "安装包内容不对", "แพ็กเกจไม่ถูกต้อง"),
+        F::Signature => pick(lang, "signature", "签名不对", "ลายเซ็นไม่ถูกต้อง"),
+        F::TeamId => pick(lang, "wrong developer", "开发者不符", "ผู้พัฒนาไม่ตรงกัน"),
+        F::BundleId => pick(lang, "wrong app id", "应用标识不符", "รหัสแอปไม่ตรงกัน"),
+        F::Version => pick(lang, "version mismatch", "版本不符", "เวอร์ชันไม่ตรงกัน"),
+        F::Notarization => pick(lang, "not notarized", "未经公证", "ยังไม่ผ่านการรับรอง"),
+        F::Replace => pick(lang, "replace failed, rolled back", "替换失败，已回滚", "แทนที่ไม่สำเร็จ ย้อนกลับแล้ว"),
+        F::Io => pick(lang, "file error", "文件错误", "ไฟล์ผิดพลาด"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -723,6 +810,41 @@ mod tests {
             let dl = qwen3_status(lang, "X", 1, S::Downloading(42), Some((300_000_000, 713_000_000)));
             assert!(dl.contains("300") && dl.contains("713"), "下载中要写字节数：{dl}");
         }
+    }
+
+    #[cfg(not(feature = "app-store"))]
+    #[test]
+    fn update_menu_texts_cover_every_phase_and_language() {
+        use crate::update::{FailReason as F, Phase as P};
+        let reasons = [
+            F::Network, F::NoAsset, F::Checksum, F::Disk, F::BadArchive, F::Signature,
+            F::TeamId, F::BundleId, F::Version, F::Notarization, F::Replace, F::Io,
+        ];
+        let mut phases = vec![P::Idle, P::Checking, P::UpToDate, P::CheckFailed, P::Available, P::Installing];
+        phases.extend(reasons.iter().map(|r| P::Failed(*r)));
+        for lang in Lang::ALL {
+            for p in &phases {
+                assert!(!update_check_item(lang, p, "0.33.0").is_empty());
+                for can in [true, false] {
+                    let s = update_install_item(lang, p, "0.34.0", can);
+                    assert!(s.contains("v0.34.0"), "{lang:?}/{p:?}: {s}");
+                }
+            }
+            assert!(update_check_item(lang, &P::UpToDate, "0.33.0").contains("v0.33.0"));
+            if lang != Lang::En {
+                assert_ne!(update_relogin_hint(lang), update_relogin_hint(Lang::En));
+            }
+            for r in reasons {
+                if lang != Lang::En {
+                    assert_ne!(update_fail_reason(lang, r), update_fail_reason(Lang::En, r), "{lang:?}/{r:?} 漏翻");
+                }
+            }
+        }
+        // 能就地更新 vs 只能开下载页，文案必须看得出区别
+        assert_ne!(
+            update_install_item(Lang::Zh, &P::Available, "0.34.0", true),
+            update_install_item(Lang::Zh, &P::Available, "0.34.0", false)
+        );
     }
 
     #[test]

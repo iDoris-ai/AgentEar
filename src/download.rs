@@ -575,8 +575,10 @@ fn fetch(spec: &ModelSpec, part: &Path) -> Result<()> {
 ///
 /// 用固定长度的原子槽位而不是 `Mutex<Vec>`：信号处理函数里只能 `kill(2)`，
 /// 不能锁、不能分配（`sidecar::on_signal` 的规矩）。同时在跑的下载最多是
-/// 泰语 + 两档 Qwen3 + 声纹 + MeloTTS，6 个槽够用；满了只打日志（退出时那一个收不掉，不影响下载本身）。
-static CURL_PIDS: [std::sync::atomic::AtomicI32; 6] = [
+/// 泰语 + 两档 Qwen3 + 声纹 + MeloTTS + 自更新安装包，8 个槽够用；满了只打日志（退出时那一个收不掉，不影响下载本身）。
+static CURL_PIDS: [std::sync::atomic::AtomicI32; 8] = [
+    std::sync::atomic::AtomicI32::new(0),
+    std::sync::atomic::AtomicI32::new(0),
     std::sync::atomic::AtomicI32::new(0),
     std::sync::atomic::AtomicI32::new(0),
     std::sync::atomic::AtomicI32::new(0),
