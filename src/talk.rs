@@ -737,6 +737,44 @@ pub fn stop_playback() -> bool {
     }
 }
 
+/// 正在进行的「说话会话」数：一次回答 / 一条播报 / 一句提示，从开始合成到最后一句播完。
+///
+/// 只看 `PLAYING` 句柄不够（grok 复核 High 1）：流式回答两句之间、宿主播报还在合成时，
+/// 句柄槽是空的，自动开麦会在这个空档开麦，下一句就被录进去。
+static SPEAKING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// 说话会话的 RAII 标记：活着就算「在说话」，drop 时减一（含 panic 展开）。
+#[must_use = "标记一 drop 就不算在说话了"]
+pub struct SpeakingGuard(());
+
+impl Drop for SpeakingGuard {
+    fn drop(&mut self) {
+        SPEAKING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// 开始一段说话会话（可嵌套）。
+pub fn speaking_session() -> SpeakingGuard {
+    SPEAKING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    SpeakingGuard(())
+}
+
+/// 此刻是否「在说话」：有声音在播，**或**有说话会话没结束（合成中 / 句间空档）。
+/// 声纹场景的自动开麦用它避开正在说的回答与播报。
+///
+/// 句柄锁中毒时按「在播」处理（fail closed）：宁可晚开麦，也不在可能有声音时开。
+pub fn is_playing() -> bool {
+    if SPEAKING.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        return true;
+    }
+    slot_says_playing(PLAYING.lock())
+}
+
+/// 句柄槽 → 在不在播。锁中毒算在播（fail closed）。拆出来是为了能拿一把局部的锁测中毒。
+fn slot_says_playing<T>(slot: std::sync::LockResult<std::sync::MutexGuard<'_, Option<T>>>) -> bool {
+    slot.map(|s| s.is_some()).unwrap_or(true)
+}
+
 impl Player {
     /// 写临时文件并起 `afplay`，**不阻塞**。等价于 [`Self::start_at`] 且 rate = 1.0。
     pub fn start(wav_bytes: &[u8]) -> Result<Self> {
@@ -2815,6 +2853,8 @@ pub fn speak_then_at(
     on_begin: &mut dyn FnMut(),
     rate: f32,
 ) -> Result<Duration> {
+    // 合成阶段就算「在说话」：自动开麦不在合成到一半时开
+    let _speaking = speaking_session();
     let started = Instant::now();
     let wav = engines.tts.synthesize(text, lang)?;
     let synth = started.elapsed();
@@ -3048,6 +3088,55 @@ pub mod tests_support {
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
         out.write_all(&data).unwrap();
         out
+    }
+}
+
+#[cfg(test)]
+mod speaking_tests {
+    use super::*;
+
+    struct ProbeTts(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl TtsEngine for ProbeTts {
+        fn name(&self) -> &'static str {
+            "probe"
+        }
+        /// 记下「合成时算不算在说话」，然后失败——测试绝不出声。
+        fn synthesize(&self, _: &str, _: TalkLang) -> Result<Vec<u8>> {
+            self.0.store(is_playing(), std::sync::atomic::Ordering::SeqCst);
+            anyhow::bail!("测试桩：不合成")
+        }
+    }
+
+    /// High 1：合成阶段（还没有播放句柄）就算「在说话」，自动开麦不在这时开。
+    #[test]
+    fn synthesis_counts_as_speaking() {
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let engines = Engines {
+            llm: std::sync::Arc::new(WeatherMock::new("晴")),
+            tts: std::sync::Arc::new(ProbeTts(seen.clone())),
+        };
+        assert!(speak(&engines, "你好", TalkLang::Zh).is_err());
+        assert!(seen.load(std::sync::atomic::Ordering::SeqCst), "合成时就算在说话");
+    }
+
+    #[test]
+    fn a_speaking_session_counts_as_playing() {
+        let g = speaking_session();
+        assert!(is_playing());
+        drop(g);
+    }
+
+    /// Low 8：句柄锁中毒按「在播」处理。
+    #[test]
+    fn a_poisoned_slot_counts_as_playing() {
+        let m: std::sync::Mutex<Option<()>> = std::sync::Mutex::new(None);
+        assert!(!slot_says_playing(m.lock()));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = m.lock().unwrap();
+            panic!("毒一下");
+        }));
+        assert!(m.is_poisoned());
+        assert!(slot_says_playing(m.lock()), "中毒：fail closed");
     }
 }
 

@@ -610,6 +610,20 @@ pub fn briefing_melo_status(lang: Lang, state: crate::download::State) -> String
     }
 }
 
+/// 设置窗口「播报声音」状态行右边按钮的文字。`None` = 不显示按钮。
+///
+/// 照 Qwen3 那几行的规矩，但 MeloTTS 下载中不给「取消」（状态行里百分比已经
+/// 说明在下，按钮只在「能发起动作」时出现）：未下载 → 下载，失败 → 重试，
+/// 下载中 / 校验中 / 已安装 → 不显示。
+pub fn briefing_melo_button(lang: Lang, state: crate::download::State) -> Option<&'static str> {
+    use crate::download::State as S;
+    match state {
+        S::Absent => Some(pick(lang, "Download", "下载", "ดาวน์โหลด")),
+        S::Failed(_) => Some(pick(lang, "Retry", "重试", "ลองใหม่")),
+        S::Downloading(_) | S::Verifying | S::Ready => None,
+    }
+}
+
 fn fail_reason(lang: Lang, f: crate::download::Fail) -> &'static str {
     use crate::download::Fail as F;
     match f {
@@ -826,6 +840,49 @@ mod tests {
         assert!(briefing_melo_status(Lang::En, State::Absent).contains("not downloaded"));
         assert!(briefing_melo_status(Lang::En, State::Downloading(7)).contains("downloading 7%"));
         assert!(briefing_melo_status(Lang::En, State::Ready).contains("installed"));
+    }
+
+    /// 「播报声音」状态行右边的按钮：未下载 → 下载，失败 → 重试，
+    /// 下载中 / 校验中 / 已安装 → 不显示。三种语言都钉住。
+    #[test]
+    fn briefing_melo_button_covers_every_state() {
+        use crate::download::{Fail, State};
+        let states = [
+            State::Absent,
+            State::Downloading(42),
+            State::Verifying,
+            State::Ready,
+            State::Failed(Fail::Network),
+            State::Failed(Fail::Cancelled),
+        ];
+        for lang in Lang::ALL {
+            for st in states {
+                // 纯函数不 panic、状态全覆盖即可
+                let _ = briefing_melo_button(lang, st);
+            }
+            assert_eq!(
+                briefing_melo_button(lang, State::Absent),
+                Some(pick(lang, "Download", "下载", "ดาวน์โหลด")),
+                "{lang:?} 未下载给下载按钮"
+            );
+            assert_eq!(
+                briefing_melo_button(lang, State::Failed(Fail::Network)),
+                Some(pick(lang, "Retry", "重试", "ลองใหม่")),
+                "{lang:?} 失败给重试按钮"
+            );
+            assert_eq!(
+                briefing_melo_button(lang, State::Failed(Fail::Cancelled)),
+                Some(pick(lang, "Retry", "重试", "ลองใหม่")),
+                "{lang:?} 取消也算失败，给重试"
+            );
+            assert_eq!(briefing_melo_button(lang, State::Downloading(1)), None, "{lang:?} 下载中不显示");
+            assert_eq!(briefing_melo_button(lang, State::Verifying), None, "{lang:?} 校验中不显示");
+            assert_eq!(briefing_melo_button(lang, State::Ready), None, "{lang:?} 已安装不显示");
+        }
+        assert_eq!(briefing_melo_button(Lang::Zh, State::Absent), Some("下载"));
+        assert_eq!(briefing_melo_button(Lang::Zh, State::Failed(Fail::Io)), Some("重试"));
+        assert_eq!(briefing_melo_button(Lang::En, State::Absent), Some("Download"));
+        assert_eq!(briefing_melo_button(Lang::En, State::Failed(Fail::Disk)), Some("Retry"));
     }
 
     /// 设置里要写明默认是 5 分钟。10 分钟和 15 分钟不能也标成默认。

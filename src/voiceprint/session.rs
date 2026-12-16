@@ -70,23 +70,24 @@ fn scrap_if_expired(slot: &mut Option<Slot>) -> bool {
 }
 
 /// 设一条意图（带过期时间、新的代数）。菜单入口调它。
-fn set_intent(intent: Intent) {
+fn set_intent(intent: Intent) -> u64 {
     let deadline = Instant::now() + INTENT_TTL;
     let gen = GEN.fetch_add(1, Ordering::SeqCst) + 1;
     *lock() = Some(Slot { intent, deadline, gen });
     crate::tray::set_vp_intent(true);
+    gen
 }
 
-/// 菜单点「录入声纹」：从清空旧样本开始。
-pub fn start_enroll() {
+/// 菜单点「录入声纹」：从清空旧样本开始。返回这一代的代数（自动开麦请求带着它）。
+pub fn start_enroll() -> u64 {
     log::info!("声纹意图：开始录入声纹（5 分钟内要录够样本）");
-    set_intent(Intent::Enroll { collected: Vec::new() });
+    set_intent(Intent::Enroll { collected: Vec::new() })
 }
 
-/// 菜单点「验证一次」。
-pub fn start_verify_once() {
+/// 菜单点「验证一次」。返回这一代的代数。
+pub fn start_verify_once() -> u64 {
     log::info!("声纹意图：验证一次（5 分钟内说一句话）");
-    set_intent(Intent::VerifyOnce);
+    set_intent(Intent::VerifyOnce)
 }
 
 /// 无条件清掉意图（测试、或「整件事作废」的场合）。删声纹要用 [`cancel_and`]：
@@ -165,6 +166,16 @@ pub fn push_sample(gen: u64, samples: Vec<f32>) -> Option<usize> {
             collected.push(samples);
             Some(collected.len())
         }
+        _ => None,
+    }
+}
+
+/// 第 `gen` 代录入已经收了几段；槽里已经不是这一代的录入（过期 / 被删 / 重开）→ `None`。
+pub fn enroll_count(gen: u64) -> Option<usize> {
+    let mut slot = lock();
+    scrap_if_expired(&mut slot);
+    match slot.as_ref() {
+        Some(Slot { intent: Intent::Enroll { collected }, gen: g, .. }) if *g == gen => Some(collected.len()),
         _ => None,
     }
 }
@@ -310,6 +321,7 @@ pub fn test_guard() -> std::sync::MutexGuard<'static, ()> {
     static G: Mutex<()> = Mutex::new(());
     let g = G.lock().unwrap_or_else(|e| e.into_inner());
     clear_intent();
+    crate::voiceprint::automic::cancel();
     g
 }
 

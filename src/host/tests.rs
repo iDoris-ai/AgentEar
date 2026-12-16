@@ -1824,3 +1824,28 @@ fn melo_outcome_reports_stop_as_interrupted() {
     assert_eq!(melo_outcome(&failed, false, false), PlayOutcome::Failed("tts_unavailable"));
     assert_eq!(melo_outcome(&failed, true, false), PlayOutcome::Interrupted);
 }
+
+/// High 1（grok 复核）：宿主播报从派线程开始就算「在说话」（含合成阶段），
+/// 声纹场景的自动开麦不在播报合成 / 两条之间开麦。
+#[test]
+fn host_playback_counts_as_speaking_for_the_whole_play() {
+    let _g = test_guard();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let tx = StdMutex::new(tx);
+    let player: Player = Arc::new(move |_s: &SpeakCmd, _on_begin: &mut dyn FnMut()| {
+        let _ = tx.lock().unwrap().send(talk::is_playing());
+        PlayOutcome::Completed
+    });
+    let cmd = SpeakCmd {
+        command_id: "c-speaking".into(),
+        text: "t".into(),
+        lang: "zh-CN".into(),
+        voice: None,
+        style: None,
+        tone: None,
+        rate: None,
+    };
+    run_effects(vec![Effect::Play(cmd)], &player);
+    let seen = rx.recv_timeout(Duration::from_secs(5)).expect("播放器被调用");
+    assert!(seen, "播报期间（合成 + 播放）算在说话");
+}

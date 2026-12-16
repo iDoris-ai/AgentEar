@@ -269,6 +269,9 @@ const TAG_SV_PAIR_DL: isize = 960;
 /// 下拉框再点一次「已经选中的泰语」不会触发 action，失败后靠这个按钮重试。
 /// ⚠️ 必须 < `TAG_DEVICE_BASE`（1000），否则会被设备区吞掉。
 const TAG_THAI_RETRY: isize = 961;
+/// 设置窗口「播报声音」MeloTTS 状态行右边的按钮（下载 / 重试）。
+/// ⚠️ 必须 < `TAG_DEVICE_BASE`（1000），否则会被设备区吞掉。
+const TAG_MELO_DL: isize = 962;
 /// 设置窗口「录音上限」：`+0` 5 分钟，`+1` 10 分钟，`+2` 15 分钟。
 /// ⚠️ 必须 < `TAG_DEVICE_BASE`（1000），否则会被设备区吞掉。
 const TAG_RECORD_LIMIT_BASE: isize = 970;
@@ -1024,9 +1027,7 @@ fn voiceprint_menu_entries(
 /// 装好才设 Enroll 意图并念提示。模型已装则直接开始录入。
 fn voiceprint_enroll_clicked() {
     if crate::voiceprint::model::is_installed() {
-        crate::voiceprint::session::start_enroll();
-        let cfg = config::get();
-        crate::speak_notice(&cfg, "请按录音键，随便说三句话，每句两秒以上");
+        start_enroll_and_listen();
         return;
     }
     if VP_MODEL_DL.swap(true, Ordering::SeqCst) {
@@ -1041,8 +1042,7 @@ fn voiceprint_enroll_clicked() {
             // 用户点的是「录入声纹」：下完直接接着录，不要求再点一次
             Ok(p) => {
                 log::info!("声纹模型已装好：{}", p.display());
-                crate::voiceprint::session::start_enroll();
-                crate::speak_notice(&config::get(), "请按录音键，随便说三句话，每句两秒以上");
+                start_enroll_and_listen();
             }
             Err(e) => {
                 log::error!("声纹模型下载失败: {e:#}");
@@ -1052,11 +1052,25 @@ fn voiceprint_enroll_clicked() {
     });
 }
 
-/// 点「验证一次」：设意图并念「请说口令」（菜单保证档案和规则都在时才可点）。
+/// 开始录入：设 Enroll 意图，念「开始录入声纹，第一段，请说话」，**念完自动开麦**，说完自动停；
+/// 后面几段由守护进程收完一段后接着提示、接着自动开麦（`main.rs::handle_enroll_sample`）。
+fn start_enroll_and_listen() {
+    let gen = crate::voiceprint::session::start_enroll();
+    crate::speak_then_listen(
+        &config::get(),
+        "开始录入声纹，第一段，请说话",
+        crate::voiceprint::automic::Purpose::Enroll { gen, retries: 0 },
+    );
+}
+
+/// 点「验证一次」：设意图并念「请说口令」，**念完自动开麦**（菜单保证档案和规则都在时才可点）。
 fn voiceprint_verify_clicked() {
-    crate::voiceprint::session::start_verify_once();
-    let cfg = config::get();
-    crate::speak_notice(&cfg, "请说口令");
+    let gen = crate::voiceprint::session::start_verify_once();
+    crate::speak_then_listen(
+        &config::get(),
+        "请说口令",
+        crate::voiceprint::automic::Purpose::VerifyOnce { gen },
+    );
 }
 
 /// 点「设置口令规则…」：osascript 弹框收一行（密文输入）。空 = 不改；点取消（退出码非 0）也不改。
@@ -1265,6 +1279,7 @@ fn handle(tag: isize, mtm: MainThreadMarker) {
         || handle_sv_pair(tag)
         || handle_thai_retry(tag)
         || handle_briefing_tts(tag)
+        || handle_melo_dl(tag)
     {
         return;
     }
@@ -1610,6 +1625,18 @@ fn handle_briefing_tts(tag: isize) -> bool {
     true
 }
 
+/// 「播报声音」MeloTTS 状态行右边的按钮（下载 / 重试）：只管发起下载，
+/// `melo::fetch_async` 内部会去重（已在下载 / 已装好都不会起第二个线程）。
+fn handle_melo_dl(tag: isize) -> bool {
+    if tag != TAG_MELO_DL {
+        return false;
+    }
+    log::info!("设置窗口：手动开始下载 MeloTTS（约 200 MB）");
+    crate::melo::fetch_async();
+    refresh_briefing_row(config::get().ui_lang);
+    true
+}
+
 /// tag → 音色下标。只认 `800..900`，别的区间（900 引擎 / 950 下载 / 1000 设备）一律不是音色。
 fn voice_index_for_tag(tag: isize) -> Option<usize> {
     (TAG_VOICE_BASE..TAG_VOICE_BASE + VOICE_TAG_SPAN as isize)
@@ -1642,6 +1669,9 @@ fn open_path(p: Option<PathBuf>) {
 // `Send`/`Sync`——`thread_local!` 不要求这个，`static` 要求。反正这个
 // 值只会在主线程被摸到（`MainThreadMarker` 保证），跟线程本地存储的
 // 语义正合适。
+/// 设置窗口「播报声音」那一行的控件：下拉框、状态文字、下载/重试按钮。
+type BriefingRow = (Retained<NSPopUpButton>, Retained<NSTextField>, Retained<NSButton>);
+
 thread_local! {
     static SETTINGS_WINDOW: std::cell::RefCell<Option<Retained<NSWindow>>> =
         const { std::cell::RefCell::new(None) };
@@ -1668,8 +1698,8 @@ thread_local! {
     /// 设置窗口里泰语模型那一行（状态 + 下载/重试）。
     static THAI_ROW: std::cell::RefCell<Option<(Retained<NSTextField>, Retained<NSButton>)>> =
         const { std::cell::RefCell::new(None) };
-    /// 设置窗口「播报声音」那一行（下拉框 + MeloTTS 安装状态），同样由 0.5 s 定时器活刷新。
-    static BRIEFING_ROW: std::cell::RefCell<Option<(Retained<NSPopUpButton>, Retained<NSTextField>)>> =
+    /// 设置窗口「播报声音」那一行（下拉框 + MeloTTS 安装状态 + 下载/重试按钮），同样由 0.5 s 定时器活刷新。
+    static BRIEFING_ROW: std::cell::RefCell<Option<BriefingRow>> =
         const { std::cell::RefCell::new(None) };
     /// 这次设置窗口内容是用哪种界面语言画的。和配置不一致时整页重画。
     static SETTINGS_BUILT_LANG: Cell<Option<Lang>> = const { Cell::new(None) };
@@ -2283,8 +2313,17 @@ fn build_settings_content(
         content.addSubview(&popup);
         let row_y = next_row();
         let label = info_label(mtm, "", row_y);
+        label.setFrame(rect(
+            MARGIN + 18.0,
+            row_y,
+            SETTINGS_WIDTH - 2.0 * MARGIN - 18.0 - 110.0,
+            ROW_H,
+        ));
+        let b = action_button(mtm, &target, "", TAG_MELO_DL, row_y);
+        b.setFrame(rect(SETTINGS_WIDTH - MARGIN - 104.0, row_y, 104.0, ROW_H));
         content.addSubview(&label);
-        BRIEFING_ROW.with(|r| *r.borrow_mut() = Some((popup, label)));
+        content.addSubview(&b);
+        BRIEFING_ROW.with(|r| *r.borrow_mut() = Some((popup, label, b)));
         refresh_briefing_row(lang);
     }
     }
@@ -2394,12 +2433,12 @@ fn briefing_tts_popup(mtm: MainThreadMarker, target: &MenuTarget, y: f64) -> Ret
     popup
 }
 
-/// 刷新设置窗口「播报声音」那一行：下拉框标题和选中项 + MeloTTS 安装状态。
+/// 刷新设置窗口「播报声音」那一行：下拉框标题和选中项 + MeloTTS 安装状态 + 右边的按钮。
 /// 窗口没打开时什么也不做。
 fn refresh_briefing_row(lang: Lang) {
     BRIEFING_ROW.with(|r| {
         let r = r.borrow();
-        let Some((popup, label)) = r.as_ref() else { return };
+        let Some((popup, label, button)) = r.as_ref() else { return };
         let cfg = config::get();
         if let Some(menu) = popup.menu() {
             if let Some(it) = menu.itemAtIndex(0) {
@@ -2410,10 +2449,16 @@ fn refresh_briefing_row(lang: Lang) {
             }
         }
         popup.selectItemAtIndex(briefing_popup_index(cfg.briefing_tts_engine) as isize);
-        label.setStringValue(&NSString::from_str(&i18n::briefing_melo_status(
-            lang,
-            crate::melo::progress(),
-        )));
+        let st = crate::melo::progress();
+        label.setStringValue(&NSString::from_str(&i18n::briefing_melo_status(lang, st)));
+        match i18n::briefing_melo_button(lang, st) {
+            Some(t) => {
+                button.setTitle(&NSString::from_str(t));
+                button.setHidden(false);
+                button.setEnabled(true);
+            }
+            None => button.setHidden(true),
+        }
     });
 }
 
@@ -2719,6 +2764,21 @@ mod tests {
         assert_eq!(voice_index_for_tag(TAG_BRIEFING_TTS_BASE + 1), None);
         assert_eq!(qwen3_model_for_tag(TAG_BRIEFING_TTS_BASE, TAG_QWEN3_DL_BASE), None);
         assert_eq!(qwen3_model_for_tag(TAG_BRIEFING_TTS_BASE, TAG_ASR_ENGINE_BASE + 1), None);
+    }
+
+    /// MeloTTS 状态行按钮的 tag 不能落进音色 / Qwen3 / 播报下拉框 / 设备任何一个区间。
+    #[test]
+    fn melo_dl_tag_stays_in_its_own_slot() {
+        const {
+            assert!(TAG_MELO_DL > TAG_THAI_RETRY);
+            assert!(TAG_MELO_DL < TAG_RECORD_LIMIT_BASE);
+            assert!(TAG_MELO_DL < TAG_DEVICE_BASE, "会被设备区吞掉");
+        }
+        assert_eq!(voice_index_for_tag(TAG_MELO_DL), None);
+        assert_eq!(qwen3_model_for_tag(TAG_MELO_DL, TAG_QWEN3_DL_BASE), None);
+        assert_eq!(qwen3_model_for_tag(TAG_MELO_DL, TAG_ASR_ENGINE_BASE + 1), None);
+        assert_eq!(briefing_engine_for_tag(TAG_MELO_DL), None);
+        assert!(!handle_briefing_tts(TAG_MELO_DL), "MeloTTS 按钮不是下拉框条目");
     }
 
     /// MAS 子集的设置窗口：界面语言 + 提示音 + 录音上限 + 保留期两行 + 底部两行。

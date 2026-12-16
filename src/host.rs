@@ -1630,6 +1630,17 @@ pub fn take_awaiting_gen() -> Option<Awaited> {
     }
 }
 
+/// 还没过期的那条待确认的序号（每条 `await_confirm_in` 一个新序号）。声纹自动开麦用它认
+/// 「还是念问句时那一条」。
+pub fn awaiting_seq() -> Option<u64> {
+    AWAITING
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .filter(|a| Instant::now() <= a.deadline)
+        .map(|a| a.seq)
+}
+
 pub fn has_awaiting() -> bool {
     AWAITING
         .lock()
@@ -2194,7 +2205,11 @@ pub fn run_effects(fx: Vec<Effect>, player: &Player) {
             }
             Effect::Play(s) => {
                 let player = player.clone();
+                // 说话会话在**派线程之前**拿：上一条播完、在这里派下一条时，
+                // 新标记先立起来、旧的才放，队列里两条之间没有「没在说话」的空档。
+                let speaking = talk::speaking_session();
                 std::thread::spawn(move || {
+                    let _speaking = speaking;
                     let mut began = false;
                     let id = s.command_id.clone();
                     let outcome = player(&s, &mut || {

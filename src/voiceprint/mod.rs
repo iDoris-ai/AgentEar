@@ -10,6 +10,7 @@
 //! 声音能通过声纹阈值（0.48–0.64）**，所以模块文档与日志都不许把它说成
 //! 「安全」「认证」。声纹向量只存本机（0600），绝不交给宿主、不写日志。
 
+pub mod automic;
 pub mod embed;
 pub mod fbank;
 pub mod model;

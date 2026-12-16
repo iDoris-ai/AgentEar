@@ -68,7 +68,16 @@ enum State {
         /// 按下录音键那一刻的口令门快照（grok 复核 #164 High）：松键时与它取并集，
         /// 录音中待确认过期 / 附着 Agent24 作废了本地待确认，这一轮照样截下。
         gate_at_press: voiceprint::session::GateSnapshot,
+        /// 声纹场景自动开的麦（录入 / 验证一次 / 口令确认）：带端点检测，说完自动停。
+        /// 按键开的麦为 None——行为与原来一样。
+        auto: Option<AutoRec>,
     },
+}
+
+/// 一段自动开麦录音的状态。
+struct AutoRec {
+    purpose: voiceprint::automic::Purpose,
+    ep: voiceprint::automic::Endpointer,
 }
 
 /// 本程序认识的所有 `--flag`（含只在子命令里被 `flag_value` 取值的那些）。
@@ -1736,6 +1745,8 @@ fn worker(
 
     // 启动时从 raw/.tmp 抢救出来的上次中断的录音：raw 已经提交，这里只补转写。
     let mut recovered = store.take_recovered();
+    // 上一段自动录音结束（处理完）的时刻：紧跟着到的按键当「停」吃掉（`route_key`）。
+    let mut auto_stopped_at: Option<Instant> = None;
 
     loop {
         // 空闲时一次补一条（只落 derived 转写：不上屏、不进剪贴板、不入知识库、不出声）。
@@ -1758,12 +1769,22 @@ fn worker(
 
         // 录音期间持续把采样搬进 session，避免 channel 无限堆积
         if let State::Recording {
-            session, recorder, ..
+            session, recorder, auto, ..
         } = &mut state
         {
             let pcm = recorder.drain();
             if !pcm.is_empty() {
                 session.write(&pcm)?;
+            }
+            // 自动开的麦：端点检测说停就停（说完 / 没开口 / 到上限）
+            if let Some(a) = auto.as_mut() {
+                if let voiceprint::automic::Verdict::Stop(r) = a.ep.push(&pcm) {
+                    log::info!("自动录音结束（{r:?}，有效语音 {:.1}s）", a.ep.speech_secs());
+                    state = finish(state, &store, asr.as_ref(), Some(r))?;
+                    // 从处理完这一刻起算：处理期间按下、排在通道里的键也会被当成「停」吃掉
+                    auto_stopped_at = Some(Instant::now());
+                    continue;
+                }
             }
             // 每秒报一次时长，让「正在录」这件事可见
             tray::set_secs(session.duration_secs() as u32);
@@ -1777,17 +1798,24 @@ fn worker(
                     "录音超过 {:.0} 秒上限，自动停止（设置里的录音上限，默认 {:.0} 秒）",
                     limit, asr::MAX_SEGMENT_SECS
                 );
-                state = finish(state, &store, asr.as_ref())?;
+                state = finish(state, &store, asr.as_ref(), None)?;
                 continue;
             }
         }
 
         if let Ok(signal) = rx.try_recv() {
             let recording = matches!(state, State::Recording { .. });
+            let auto_recording = matches!(state, State::Recording { auto: Some(_), .. });
             // **手势 → 动作** 的判定在 `hotkey::intent` 里（纯函数、有真值表），
             // 这里只负责执行。放那边是因为「双击写成两次单击」这种错
             // 只有真按键能暴露，而真按键在单测里造不出来。
-            let intent = hotkey::intent(signal, recording);
+            // 自动开的麦里任何一下按键都是「停」（`key_intent`）；自动录音刚停时
+            // 到的按键（同一下的余波、双击的第二下）也当「停」吃掉，不开新录音、不切模式。
+            let Some(intent) = route_key(signal, recording, auto_recording, auto_stopped_at, Instant::now())
+            else {
+                log::info!("自动录音刚停，这一下按键当作「停」，不开新录音");
+                continue;
+            };
             // 提示音按**动作之前**的模式判（见 `cue::for_intent`）。
             // 结束音不在这里响，在 `finish()` 里关掉麦克风之后响。
             let beep = cue::for_intent(intent, config::get().talk_mode);
@@ -1802,10 +1830,15 @@ fn worker(
                 }
                 hotkey::Intent::End => {
                     log::debug!("收到触发事件：结束这一段");
-                    state = finish(state, &store, asr.as_ref())?;
+                    state = finish(state, &store, asr.as_ref(), None)?;
+                    if auto_recording {
+                        auto_stopped_at = Some(Instant::now());
+                    }
                 }
                 hotkey::Intent::Begin { set_conversation } => {
                     log::debug!("收到触发事件：开始一段（{signal:?}）");
+                    // 用户自己按键 = 接管：还没开成的自动开麦请求作废（没有时是空操作）。
+                    voiceprint::automic::cancel();
                     // ⚠️ **打断优先于开始录音。** 用户按这一下键的意思是
                     // 「别说了，听我说」——工作线程那边可能正在播上一轮的回答。
                     // 先掐掉播放再开麦克风，顺序反了就会先录到自己正在放的
@@ -1863,6 +1896,17 @@ fn worker(
             }
             continue;
         }
+        // 声纹场景的自动开麦：提示念完后投递的请求，空闲时取走开麦。
+        // 有声音在播（对话回答 / 别的提示）时先不开，请求留着等。
+        if matches!(state, State::Idle) {
+            if let Some(purpose) = voiceprint::automic::take_ready(talk::is_playing()) {
+                if let Some(s) = begin_auto(&store, purpose) {
+                    state = s;
+                    last_heartbeat = Instant::now();
+                    continue;
+                }
+            }
+        }
         // 没有事件的时候别空转
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -1907,16 +1951,150 @@ fn begin(store: &store::Store) -> Result<State> {
         started: Instant::now(),
         asr_lang: cfg.asr_lang,
         gate_at_press,
+        auto: None,
     })
 }
 
-fn finish(state: State, store: &store::Store, asr: &dyn engine::AsrEngine) -> Result<State> {
+/// 自动录音裁掉开头之后的临时 wav（交给 ASR 与声纹），drop 时删掉。
+struct TrimmedWav(std::path::PathBuf);
+
+impl Drop for TrimmedWav {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// 自动录音：把 raw 从开口前 100 ms 起另写一份临时 wav（开始提示音、提示的尾音不进声纹与 ASR，
+/// grok 复核 Medium 5）。raw 本身不动。不用裁（开口很早）或裁失败 → None，调用方用整段。
+fn trim_for_auto(store: &store::Store, committed: &store::Committed, onset_secs: f32) -> Option<TrimmedWav> {
+    let start = voiceprint::automic::trim_start_sample(onset_secs);
+    if start == 0 {
+        return None;
+    }
+    let run = || -> Result<TrimmedWav> {
+        let dir = store.root().join("derived").join(".auto-trim");
+        std::fs::create_dir_all(&dir)?;
+        let out = TrimmedWav(dir.join(format!("{}.wav", committed.content_hash)));
+        let samples: Vec<i16> = hound::WavReader::open(&committed.path)?
+            .into_samples::<i16>()
+            .collect::<std::result::Result<_, _>>()?;
+        let mut w = hound::WavWriter::create(&out.0, store::wav_spec())?;
+        for &x in samples.get(start..).unwrap_or(&[]) {
+            w.write_sample(x)?;
+        }
+        w.finalize()?;
+        Ok(out)
+    };
+    match run() {
+        Ok(t) => Some(t),
+        Err(e) => {
+            log::warn!("自动录音裁开头失败，用整段: {e:#}");
+            None
+        }
+    }
+}
+
+/// 按键在录音中/空闲时被判成什么。**自动开的麦里任何一下都是「停」**——
+/// 包括双击（按键开的麦里双击只切模式、继续录）：自动录音是程序替用户开的，
+/// 用户一按键就是要它停，不是再开一段、也不是切模式。
+fn key_intent(signal: hotkey::Signal, recording: bool, auto_recording: bool) -> hotkey::Intent {
+    if recording && auto_recording {
+        return hotkey::Intent::End;
+    }
+    hotkey::intent(signal, recording)
+}
+
+/// 自动录音结束后多久之内到的按键算「停」的余波。双击两下相隔最多 500 ms
+/// （`hotkey::DOUBLE_TAP_MAX_MS`），再留 100 ms 余量。
+const AUTO_STOP_GRACE: Duration = Duration::from_millis(600);
+
+/// 一下按键该怎么处理。`None` = 吃掉：上一段自动录音刚停（`auto_stopped_at` 起
+/// [`AUTO_STOP_GRACE`] 之内），这一下是用户在停那段录音（含双击的第二下），
+/// 不能变成下一轮的「开始」（grok 复核 High 2）。
+fn route_key(
+    signal: hotkey::Signal,
+    recording: bool,
+    auto_recording: bool,
+    auto_stopped_at: Option<Instant>,
+    now: Instant,
+) -> Option<hotkey::Intent> {
+    if !recording && auto_stopped_at.is_some_and(|t| now.saturating_duration_since(t) <= AUTO_STOP_GRACE) {
+        return None;
+    }
+    Some(key_intent(signal, recording, auto_recording))
+}
+
+/// 自动开麦的那一刻这件事还要不要做：意图还是那一代 / 还有待确认，且没有断开停听。
+fn auto_mic_still_wanted(purpose: voiceprint::automic::Purpose) -> bool {
+    use voiceprint::automic::Purpose;
+    use voiceprint::session::IntentKind;
+    if !host::listening_allowed(host::state()) {
+        return false;
+    }
+    let (kind, gen) = voiceprint::session::current();
+    match purpose {
+        Purpose::Enroll { gen: g, .. } => kind == IntentKind::Enroll && gen == g,
+        Purpose::VerifyOnce { gen: g } => kind == IntentKind::VerifyOnce && gen == g,
+        Purpose::Passphrase { target } => {
+            kind == IntentKind::None
+                && passphrase_required_now()
+                && current_pending_target() == Some(target)
+        }
+    }
+}
+
+/// 声纹场景自动开麦：和按键开麦走同一条 `begin()`（同样落 raw、同样的开始提示音、
+/// 菜单栏录音标记），只多挂一个端点检测。开不了 / 不再需要就返回 None。
+fn begin_auto(store: &store::Store, purpose: voiceprint::automic::Purpose) -> Option<State> {
+    if !auto_mic_still_wanted(purpose) {
+        log::info!("自动开麦请求已经不需要了（{purpose:?}），不开");
+        return None;
+    }
+    // 和按键开麦一样：还在等边车的上一轮回答看到这个就作废自己，不在用户说话时开播。
+    talk::note_recording_started();
+    match begin(store) {
+        // 开麦（`Recorder::start`）可能卡一会儿（权限框、设备启动）：期间和 Agent24 断开、
+        // 变成停听，就不录了（grok 复核 Low 7）。录音器与未提交的段随 drop 关掉，
+        // 和「录音过短丢弃」一样不落 raw。
+        Ok(State::Recording { .. }) if !host::listening_allowed(host::state()) => {
+            log::info!("开麦期间与 Agent24 断开（停听），这次自动录音作废");
+            tray::set(tray::Status::Idle);
+            None
+        }
+        Ok(State::Recording { session, recorder, started, asr_lang, gate_at_press, .. }) => {
+            log::info!("自动开麦（{purpose:?}）：说完会自动停，按录音键也能停");
+            record_cue(Some(cue::start_for(config::get().talk_mode)));
+            Some(State::Recording {
+                session,
+                recorder,
+                started,
+                asr_lang,
+                gate_at_press,
+                auto: Some(AutoRec { purpose, ep: voiceprint::automic::Endpointer::new() }),
+            })
+        }
+        Ok(s) => Some(s),
+        Err(e) => {
+            log::error!("自动开麦失败: {e:#}");
+            None
+        }
+    }
+}
+
+/// `stop` = 端点检测停下的原因（自动开的麦）；按键停 / 到录音上限为 None。
+fn finish(
+    state: State,
+    store: &store::Store,
+    asr: &dyn engine::AsrEngine,
+    stop: Option<voiceprint::automic::StopReason>,
+) -> Result<State> {
     let State::Recording {
         mut session,
         recorder,
         started,
         asr_lang,
         gate_at_press,
+        auto,
     } = state
     else {
         return Ok(state);
@@ -1939,13 +2117,23 @@ fn finish(state: State, store: &store::Store, asr: &dyn engine::AsrEngine) -> Re
     // 模式在结束时不会变，所以就按此刻的模式挑（与 `cue::for_intent(End)` 同一判据）。
     record_cue(Some(cue::end_for(config::get().talk_mode)));
 
-    finish_recorded(session, started, asr_lang, t_release, gate, store, asr)
+    let auto = auto.map(|a| voiceprint::automic::Done {
+        purpose: a.purpose,
+        reason: stop,
+        heard_speech: a.ep.heard_speech(),
+        speech_secs: a.ep.speech_secs(),
+        onset_secs: a.ep.onset_secs(),
+    });
+    finish_recorded(session, started, asr_lang, t_release, gate, store, asr, auto)
 }
 
 /// 松键之后、麦克风已经关掉的那一半：短按确认 / 提交 raw / 转写 / 口令门 / 上屏……
 ///
 /// 从 `finish` 拆出来是为了**可测**（#164 评审 B3）：录音器要真麦克风，这一半不用，
 /// 测试可以拿一段写好的 `store::Session` + 假 ASR 走守护进程同一条路径。
+///
+/// `auto` = 这一段是声纹场景自动开的麦（按键开的为 None，行为与原来一样）。
+#[allow(clippy::too_many_arguments)]
 fn finish_recorded(
     session: store::Session,
     started: Instant,
@@ -1954,9 +2142,12 @@ fn finish_recorded(
     gate: voiceprint::session::GateSnapshot,
     store: &store::Store,
     asr: &dyn engine::AsrEngine,
+    auto: Option<voiceprint::automic::Done>,
 ) -> Result<State> {
     let secs = session.duration_secs();
-    if secs < 0.3 {
+    // 自动开的麦不管多短都**不是**短按确认（grok 复核 High 3）：用户在自动开麦后马上按键
+    // 是「停」，绝不能被当成对待确认的同意。没开口的按「没听到」收尾（下面）。
+    if secs < 0.3 && auto.is_none() {
         // **「按一下录音键」就是确认。**
         //
         // 推键式架构里，麦克风只在按键时开，所以「说确认」必须先从按键开始。
@@ -2000,6 +2191,17 @@ fn finish_recorded(
         tray::set(tray::Status::Idle);
         return Ok(State::Idle);
     }
+    // 自动开的麦一直没听到开口（端点检测 5 s 超时，或没开口就被按键停了 / 很短）：
+    // raw 照常提交（存储层不变量），不转写，按场景收尾。
+    if let Some(done) = auto.filter(|d| !d.heard_speech) {
+        match session.commit() {
+            Ok(c) => log::debug!("自动录音没开口，raw 已提交 {}", c.path.display()),
+            Err(e) => log::error!("提交 raw 音频失败: {e:#}"),
+        }
+        auto_turn_unheard(&config::get(), done);
+        tray::set(tray::Status::Idle);
+        return Ok(State::Idle);
+    }
     // 过短丢弃 / 按键确认之后才开表：那些不是「一轮」。
     let turn_mode = if config::get().talk_mode == config::TalkMode::Conversation {
         "conversation"
@@ -2031,7 +2233,10 @@ fn finish_recorded(
     log::debug!("ASR 开始（距松键 {:.0}ms）", t_release.elapsed().as_secs_f32() * 1000.0);
     input_timings::begin_asr();
     let t_asr = Instant::now();
-    let transcribed = asr.transcribe(&committed.path, asr_lang);
+    // 自动开的麦：交给 ASR 与声纹的那份裁掉开口前的提示音段（raw 落盘保留全段）
+    let trimmed = auto.and_then(|d| d.onset_secs).and_then(|o| trim_for_auto(store, &committed, o));
+    let work_path: &std::path::Path = trimmed.as_ref().map_or(&committed.path, |t| t.0.as_path());
+    let transcribed = asr.transcribe(work_path, asr_lang);
     timings::mark(timings::Stage::AsrDone);
     let asr_elapsed = t_asr.elapsed();
     let asr_probe = input_timings::take_probe();
@@ -2061,7 +2266,7 @@ fn finish_recorded(
             // （存储层不变量，不动）。排在术语纠错**之前**（#164 评审 B2.2）：否则口令原文
             // 会被送进纠错边车、改动时还会被那行 INFO 日志原样写进 agentear.log，
             // 而且验证判的是「纠错后」的文字。日志只写 reason_code 与分数，不写转写原文。
-            if voiceprint_gate(store, &gate, &committed.path, &raw_text) {
+            if voiceprint_gate(store, &gate, work_path, &raw_text, auto.as_ref()) {
                 if let Some(r) = itr.take() {
                     r.finish("voiceprint");
                 }
@@ -2332,7 +2537,11 @@ fn finish_recorded(
                     content_hash: Some(committed.content_hash.clone()),
                     asr_lang: t.lang.clone(),
                 };
+                // 整个回答（等边车 → 逐句合成 → 最后一句播完）算一次说话会话：
+                // 句间空档里声纹场景的自动开麦也得等着（grok 复核 High 1）。
+                let speaking = talk::speaking_session();
                 std::thread::spawn(move || {
+                    let _speaking = speaking;
                     // 回答线程接着这一轮的表往下打点（等边车的时间也算在「说完到听到」里——
                     // 用户确实在等它）。
                     timings::bind(turn_id);
@@ -2352,7 +2561,11 @@ fn finish_recorded(
                 r.finish("empty");
             }
             timings::finish("empty");
-            log::warn!("转写结果为空（这段音频可能没有语音）")
+            log::warn!("转写结果为空（这段音频可能没有语音）");
+            // 自动开的麦：按「没听到」收尾，别让录入 / 验证一次停在半路
+            if let Some(done) = auto {
+                auto_turn_unheard(&config::get(), done);
+            }
         }
         // raw 已经安全落盘，转写失败只是丢了一次派生结果，可以重跑
         Err(e) => {
@@ -2360,7 +2573,10 @@ fn finish_recorded(
                 r.finish("failed");
             }
             timings::finish("asr_failed");
-            log::error!("转写失败（raw 音频已保留，可重试）: {e:#}")
+            log::error!("转写失败（raw 音频已保留，可重试）: {e:#}");
+            if let Some(done) = auto {
+                auto_turn_unheard(&config::get(), done);
+            }
         }
     }
 
@@ -2536,6 +2752,8 @@ fn run_command_turn(
         Decision::AskFirst(hit) => {
             let prompt = stash_pending(hit, content_hash, text, cfg);
             announce_pending(cfg, &prompt);
+            // 口令确认开着：问句之后追加「请说口令确认」并自动开麦（关着什么都不做）
+            ask_passphrase_and_listen(cfg);
             CommandTurn::Asked
         }
         Decision::RunNow(hit) => {
@@ -2672,6 +2890,7 @@ fn run_command_turn_attached(
             let ttl = Duration::from_secs(cfg.command_confirm_secs.max(5));
             host::await_confirm_in(id, ttl, generation);
             println!("❓ 已交给 Agent24 确认（{}）", hit.phrase);
+            ask_passphrase_and_listen(cfg);
             CommandTurn::Asked
         }
         _ => {
@@ -2736,6 +2955,22 @@ fn decide_command(store: &store::Store, text: &str) -> Decision {
 static PENDING_CONFIRM: std::sync::Mutex<Option<commands::Pending>> =
     std::sync::Mutex::new(None);
 
+/// 本地待确认的代数：每 `stash_pending` 一条 +1（在 `PENDING_CONFIRM` 锁里改）。
+/// 声纹自动开麦靠它认「还是念问句时那一条」（grok 复核 High 4）。
+static PENDING_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 此刻那条待确认的身份：附着时看宿主 proposal，独立模式看本地槽。都没有 → None。
+fn current_pending_target() -> Option<voiceprint::automic::Target> {
+    use voiceprint::automic::Target;
+    if let Some(seq) = host::awaiting_seq() {
+        return Some(Target::Host(seq));
+    }
+    let slot = PENDING_CONFIRM.lock().unwrap_or_else(|e| e.into_inner());
+    slot.as_ref()
+        .filter(|p| p.is_fresh())
+        .map(|_| Target::Local(PENDING_GEN.load(std::sync::atomic::Ordering::SeqCst)))
+}
+
 /// 存一条待确认，返回它的问句（调用方负责念/打印）。
 fn stash_pending(
     hit: commands::Hit,
@@ -2748,6 +2983,7 @@ fn stash_pending(
     let pending = commands::Pending::new(hit, content_hash.to_string(), text, ttl);
     let prompt = pending.prompt.clone();
     let mut slot = PENDING_CONFIRM.lock().unwrap_or_else(|e| e.into_inner());
+    PENDING_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if let Some(old) = slot.replace(pending) {
         // 顶掉旧的要**说出来**：静默替换会让用户以为他确认的是上一条。
         log::warn!("上一条待确认（{}）被新的顶掉，已作废", old.hit.phrase);
@@ -2847,6 +3083,109 @@ pub(crate) fn speak_notice(cfg: &config::Config, text: &str) {
     }
 }
 
+/// 念一句提示，**念完**自动开麦（声纹三个场景：录入 / 验证一次 / 口令确认）。
+///
+/// 和 [`speak_notice`] 一样在独立线程里念，念完才投递开麦请求（`automic::prompt_then_post`），
+/// worker 空闲时取走开麦——提示不会被录进去。念的过程中用户按了录音键（`stop_playback`
+/// 掐掉了提示）= 用户自己接管，**不再**投递，免得他这段说完又被自动开一次麦。
+/// 没有 TTS 时只打印，照样开麦。
+pub(crate) fn speak_then_listen(cfg: &config::Config, text: &str, purpose: voiceprint::automic::Purpose) {
+    println!("{text}");
+    log::info!("声纹口令提示：{text}（念完自动开麦）");
+    #[cfg(test)]
+    {
+        let _ = cfg;
+        let line = text.to_string();
+        voiceprint::automic::prompt_then_post(
+            || {
+                test_seams::NOTICES.with(|n| n.borrow_mut().push(line));
+                true
+            },
+            purpose,
+        );
+    }
+    #[cfg(not(test))]
+    {
+        let engines = talk::Engines::from_config(cfg);
+        let lang = cfg.talk_lang;
+        let line = text.to_string();
+        std::thread::spawn(move || {
+            voiceprint::automic::prompt_then_post(
+                || {
+                    let epoch = talk::stop_epoch();
+                    if let Err(e) = talk::speak(&engines, &line, lang) {
+                        log::info!("提示没念出来（没有可用 TTS，已打印到日志）: {e:#}");
+                    }
+                    let untouched = talk::stop_epoch() == epoch;
+                    if !untouched {
+                        log::info!("提示被按键打断：用户自己在说，不再自动开麦");
+                    }
+                    untouched
+                },
+                purpose,
+            );
+        });
+    }
+}
+
+/// 向外动作进入待确认、口令确认开着：念「请说口令确认」并自动开麦（本地待确认与宿主 proposal 共用）。
+/// 开关关着什么都不做——别的场景行为一字节不变。
+///
+/// 请求带上**这一条**待确认的身份：念提示期间换成了另一条，就不开麦；录完口令时换了，就不确认。
+fn ask_passphrase_and_listen(cfg: &config::Config) {
+    if !passphrase_required_now() {
+        return;
+    }
+    let Some(target) = current_pending_target() else {
+        return;
+    };
+    speak_then_listen(cfg, "请说口令确认", voiceprint::automic::Purpose::Passphrase { target });
+}
+
+/// 自动开的麦没听到话（一直没开口 / 转写为空 / 转写失败）：按场景收尾。
+///
+/// - 录入：算这一段太短，重录（有次数上限）。
+/// - 验证一次：结束这次验证（不留着意图，免得 5 分钟内的下一句正常口述被当成口令吞掉）。
+/// - 口令确认：只结束这次自动录音，待确认照旧保留到过期，用户仍可按键再说。
+fn auto_turn_unheard(cfg: &config::Config, done: voiceprint::automic::Done) {
+    use voiceprint::automic::Purpose;
+    match done.purpose {
+        Purpose::Enroll { gen, retries } => retry_enroll_segment(cfg, gen, retries, "没听到说话"),
+        Purpose::VerifyOnce { gen } => {
+            let (kind, g) = voiceprint::session::current();
+            if kind == voiceprint::session::IntentKind::VerifyOnce && g == gen {
+                voiceprint::session::consume_verify_once(gen);
+                speak_notice(cfg, "没听到说话，这次验证结束了");
+            }
+        }
+        Purpose::Passphrase { .. } => {
+            log::info!("自动录音没听到口令：待确认保留到过期");
+            println!("（没听到口令；要确认请在过期前按录音键说口令）");
+        }
+    }
+}
+
+/// 录入的这一段不能用：没到重录上限就念提示并自动开麦重录这一段，到了就结束本次录入。
+fn retry_enroll_segment(cfg: &config::Config, gen: u64, retries: u8, why: &str) {
+    use voiceprint::automic::{ordinal_zh, Purpose, MAX_ENROLL_RETRIES};
+    let Some(have) = voiceprint::session::enroll_count(gen) else {
+        log::info!("声纹录入已经结束或过期，不再重录");
+        return;
+    };
+    let next = retries.saturating_add(1);
+    if next > MAX_ENROLL_RETRIES {
+        log::info!("录入第 {} 段重录了 {MAX_ENROLL_RETRIES} 次仍不够，结束本次录入", have + 1);
+        voiceprint::session::clear_intent_if(gen);
+        speak_notice(cfg, &format!("{why}，这次录入先结束，要录请在菜单里重新点「录入声纹」"));
+        return;
+    }
+    speak_then_listen(
+        cfg,
+        &format!("{why}，请再说一遍第{}段", ordinal_zh(have + 1)),
+        Purpose::Enroll { gen, retries: next },
+    );
+}
+
 /// 松键那一刻的口令门快照（#164 评审 B1 / B2.1）。
 ///
 /// 待确认两边都看：本地槽（独立模式）**和**宿主那边的 proposal——只看一边，
@@ -2876,6 +3215,7 @@ fn voiceprint_gate(
     gate: &voiceprint::session::GateSnapshot,
     wav_path: &std::path::Path,
     text: &str,
+    auto: Option<&voiceprint::automic::Done>,
 ) -> bool {
     use voiceprint::session::Route;
     let is_cancel = voiceprint::session::is_gate_cancel(text);
@@ -2891,14 +3231,19 @@ fn voiceprint_gate(
     let cfg = config::get();
     match route {
         Route::PassThrough => unreachable!(),
-        Route::EnrollSample => handle_enroll_sample(&cfg, wav_path, gate.intent_gen),
+        Route::EnrollSample => handle_enroll_sample(&cfg, wav_path, gate.intent_gen, auto),
         Route::VerifyOnce => {
             let outcome = run_voiceprint_verify(&cfg, wav_path, text);
             speak_notice(&cfg, &outcome.user_message());
             voiceprint::session::consume_verify_once(gate.intent_gen);
         }
         Route::PassphraseGate { is_cancel } => {
-            handle_passphrase_gate(store, &cfg, gate, wav_path, text, is_cancel)
+            // 自动开麦录的口令：只答复念问句时那一条（grok 复核 High 4）
+            let target = auto.and_then(|d| match d.purpose {
+                voiceprint::automic::Purpose::Passphrase { target } => Some(target),
+                _ => None,
+            });
+            handle_passphrase_gate(store, &cfg, gate, wav_path, text, is_cancel, target)
         }
     }
     true
@@ -2959,18 +3304,34 @@ fn run_voiceprint_verify(
 
 /// 意图 = 录入声纹：把这一轮 raw wav 收进**第 `gen` 代**录入的样本；太短不计数，
 /// 够 3 段就 enroll + save。这一轮已被路由截下，不会上屏。
-fn handle_enroll_sample(cfg: &config::Config, wav_path: &std::path::Path, gen: u64) {
+///
+/// `auto` = 这一段是自动开的麦：带着端点检测量出的有效语音时长与这一段已重录的次数。
+/// 太短 / 没录上都念提示并**自动开麦重录这一段**（最多 [`voiceprint::automic::MAX_ENROLL_RETRIES`] 次）。
+fn handle_enroll_sample(
+    cfg: &config::Config,
+    wav_path: &std::path::Path,
+    gen: u64,
+    auto: Option<&voiceprint::automic::Done>,
+) {
+    use voiceprint::automic::{ordinal_zh, Purpose, MIN_ENROLL_SPEECH_SECS};
+    let retries = match auto.map(|d| d.purpose) {
+        Some(Purpose::Enroll { gen: g, retries }) if g == gen => retries,
+        _ => 0,
+    };
     // 录入样本最短 1.5 s：太短算不出稳定向量，白攒一段噪声进平均
     let samples = match voiceprint::wav::read_wav_16k(wav_path) {
         Ok(s) => s,
         Err(e) => {
             log::error!("读录入样本失败: {e:#}");
-            speak_notice(cfg, "这段没录上，再说一句");
+            retry_enroll_segment(cfg, gen, retries, "这段没录上");
             return;
         }
     };
-    if (samples.len() as f32) < 1.5 * voiceprint::wav::TARGET_RATE as f32 {
-        speak_notice(cfg, "这句太短，再说一句");
+    // 自动开的麦整段里有前后静音，所以看端点检测量出的有效语音；按键开的照旧看整段长度
+    let too_short = (samples.len() as f32) < 1.5 * voiceprint::wav::TARGET_RATE as f32
+        || auto.is_some_and(|d| d.speech_secs < MIN_ENROLL_SPEECH_SECS);
+    if too_short {
+        retry_enroll_segment(cfg, gen, retries, "这句太短");
         return;
     }
     // 松键时在录、处理时已经过期 / 被删 / 被重开：这一段不收（照样截下，不上屏）
@@ -2981,7 +3342,11 @@ fn handle_enroll_sample(cfg: &config::Config, wav_path: &std::path::Path, gen: u
     };
     let need = voiceprint::profile::MIN_SAMPLES;
     if count < need {
-        speak_notice(cfg, &format!("还差 {} 句", need - count));
+        speak_then_listen(
+            cfg,
+            &format!("第{}段，请说话", ordinal_zh(count + 1)),
+            Purpose::Enroll { gen, retries: 0 },
+        );
         return;
     }
     // 够段数：enroll + 落盘，然后清掉意图（take_collected 只取这一代）
@@ -3072,7 +3437,15 @@ fn handle_passphrase_gate(
     wav_path: &std::path::Path,
     text: &str,
     is_cancel: bool,
+    target: Option<voiceprint::automic::Target>,
 ) {
+    // 自动开麦录的这句是冲着某一条待确认去的：那一条已经不在 / 换成了别的，就什么都不做
+    let swapped = || target.is_some_and(|t| current_pending_target() != Some(t));
+    if swapped() {
+        log::info!("口令录完时待确认已经换了一条 → 截下、不验证、不执行、不取消");
+        speak_notice(cfg, "刚才那条已经换了，这次什么都没执行");
+        return;
+    }
     // 松键时是哪一边在等。两边同时有不该发生（附着时本地槽会被清掉）；真出现就只认宿主那边，
     // 本地那条不碰——宁可让它过期，也不让一句口令确认两件事。
     let for_host = gate.host_awaiting;
@@ -3106,6 +3479,12 @@ fn handle_passphrase_gate(
     if !outcome.passed() {
         // 不通过（含 NoProfile/NoRule/ModelMissing）：念提示，待确认保留
         speak_notice(cfg, &outcome.user_message());
+        return;
+    }
+    // 验证要一会儿：期间待确认被换掉了，这句口令不拿去确认新的那条
+    if swapped() {
+        log::info!("口令通过，但验证期间待确认换了一条 → 不执行");
+        speak_notice(cfg, "刚才那条已经换了，这次什么都没执行");
         return;
     }
     if for_host {
@@ -4884,7 +5263,7 @@ mod host_wiring_tests {
         let n = (secs * 16_000.0) as usize;
         let pcm: Vec<i16> = (0..n).map(|i| ((i as f32 * 0.05).sin() * 3000.0) as i16).collect();
         session.write(&pcm).unwrap();
-        finish_recorded(session, Instant::now(), asr::AsrLang::Auto, Instant::now(), gate, store, asr)
+        finish_recorded(session, Instant::now(), asr::AsrLang::Auto, Instant::now(), gate, store, asr, None)
             .unwrap()
     }
 
@@ -4952,6 +5331,8 @@ mod host_wiring_tests {
 
         // 本地槽里仍有一条（附着期间不该有，但别靠这一道）：短按照样拦下
         stash_local(&store, &cfg, "记到钩子 买牛奶");
+        // 问句之后那句「请说口令确认」（自动开麦提示）清掉，下面只看短按这一下的提示
+        test_seams::NOTICES.with(|n| n.borrow_mut().clear());
         assert!(matches!(vp_turn(&store, 0.1, &asr_says("")), State::Idle));
         assert_eq!(hits_after_settle(&hits), 0, "口令确认开着：短按不许执行本地待确认");
         assert!(has_pending(), "被拦下的短按不动待确认");
@@ -5140,7 +5521,7 @@ mod host_wiring_tests {
         voiceprint::session::clear_intent();
 
         // 松键时没有意图，转写期间才点「录入声纹」：这一轮照常上屏，不收成样本
-        let asr = FixedAsr { text: "普通的一句话", hook: Box::new(voiceprint::session::start_enroll) };
+        let asr = FixedAsr { text: "普通的一句话", hook: Box::new(|| { voiceprint::session::start_enroll(); }) };
         vp_turn(&store, 1.0, &asr);
         assert_eq!(test_seams::clipboard(), ["普通的一句话"], "松键时没有意图：照常上屏");
         let (kind, gen2) = voiceprint::session::current();
@@ -5163,6 +5544,8 @@ mod host_wiring_tests {
         let c = with_cfg(|c| c.voiceprint_confirm = true);
         assert!(!cfg.voiceprint_confirm);
         run_command_turn(&store, &cfg, "记到钩子 买牛奶", HASH);
+        // 问句之后的「请说口令确认」（自动开麦提示）清掉，下面只看文字确认被拒的那句
+        test_seams::NOTICES.with(|n| n.borrow_mut().clear());
         assert!(matches!(run_command_turn(&store, &cfg, "确认", HASH), CommandTurn::Handled));
         assert_eq!(hits_after_settle(&hits), 0, "口令确认开着：文字确认不执行");
         assert!(has_pending(), "待确认留着，等口令");
@@ -5195,7 +5578,7 @@ mod host_wiring_tests {
         let _c = with_cfg(|c| c.voiceprint_confirm = true);
         let mut session = store.begin().unwrap();
         session.write(&[0i16; 1600]).unwrap();
-        finish_recorded(session, Instant::now(), asr::AsrLang::Auto, Instant::now(), gate, &store, &asr_says(""))
+        finish_recorded(session, Instant::now(), asr::AsrLang::Auto, Instant::now(), gate, &store, &asr_says(""), None)
             .unwrap();
         assert_eq!(hits_after_settle(&hits), 0);
         assert!(has_pending());
@@ -5216,7 +5599,7 @@ mod host_wiring_tests {
         let turn = |gate| {
             let mut session = store.begin().unwrap();
             session.write(&vec![100i16; 16_000]).unwrap();
-            finish_recorded(session, Instant::now(), asr::AsrLang::Auto, Instant::now(), gate, &store, &asr_says("木头桌子27"))
+            finish_recorded(session, Instant::now(), asr::AsrLang::Auto, Instant::now(), gate, &store, &asr_says("木头桌子27"), None)
                 .unwrap();
         };
 
@@ -5296,6 +5679,322 @@ mod host_wiring_tests {
         assert!(line.contains("已设置"));
         cfg.voiceprint_rule = None;
         assert!(format!("{:?}", config_for_log(&cfg)).contains("voiceprint_rule: None"));
+    }
+
+    // ---------------------------------------------- 声纹场景的自动开麦（录入 / 验证一次 / 口令确认）
+
+    /// 自动开的麦录完一段：和 `vp_turn` 一样走 `finish_recorded`，多带端点检测的摘要。
+    fn vp_auto_turn(store: &store::Store, secs: f32, asr: &FixedAsr, done: voiceprint::automic::Done) -> State {
+        assert_eq!(config::get().talk_mode, config::TalkMode::InputMethod, "测试不许进对话模式（会出声）");
+        let gate = gate_snapshot();
+        let mut session = store.begin().unwrap();
+        let n = (secs * 16_000.0) as usize;
+        let pcm: Vec<i16> = (0..n).map(|i| ((i as f32 * 0.05).sin() * 3000.0) as i16).collect();
+        session.write(&pcm).unwrap();
+        finish_recorded(session, Instant::now(), asr::AsrLang::Auto, Instant::now(), gate, store, asr, Some(done))
+            .unwrap()
+    }
+
+    fn auto_done(
+        purpose: voiceprint::automic::Purpose,
+        reason: Option<voiceprint::automic::StopReason>,
+        speech_secs: f32,
+    ) -> voiceprint::automic::Done {
+        voiceprint::automic::Done {
+            purpose,
+            reason,
+            heard_speech: speech_secs > 0.0,
+            speech_secs,
+            onset_secs: (speech_secs > 0.0).then_some(0.0),
+        }
+    }
+
+    fn last_notice() -> String {
+        test_seams::notices().last().cloned().unwrap_or_default()
+    }
+
+    fn raw_count(store: &store::Store) -> usize {
+        std::fs::read_dir(store.root().join("raw/audio"))
+            .map(|it| it.flatten().filter(|e| e.path().is_file()).count())
+            .unwrap_or(0)
+    }
+
+    /// 自动开的麦里任何一下按键都是「停」（含双击）；按键开的麦行为不变。
+    #[test]
+    fn a_key_press_during_auto_recording_always_stops_it() {
+        use hotkey::{Intent, Signal, TapKind};
+        let sigs = [Signal::ManualToggle, Signal::Tap(TapKind::Single), Signal::Tap(TapKind::Double)];
+        for s in sigs {
+            assert_eq!(key_intent(s, true, true), Intent::End, "自动录音中按 {s:?}：停");
+            for rec in [false, true] {
+                assert_eq!(key_intent(s, rec, false), hotkey::intent(s, rec), "按键开的麦：原样");
+            }
+        }
+        assert_eq!(
+            key_intent(Signal::Tap(TapKind::Double), true, false),
+            Intent::SwitchToConversation,
+            "按键开的麦里双击仍只切模式"
+        );
+    }
+
+    /// 录入：一段收下 → 念下一段并请求自动开麦；有效语音太短 → 重录这一段（最多 2 次），
+    /// 第三次还短 → 结束本次录入并提示。样本轮次一律不上屏、不落库。
+    #[test]
+    fn auto_enroll_moves_to_the_next_segment_and_retries_short_ones() {
+        use voiceprint::automic::{pending, Purpose, StopReason};
+        let (_g, store, _cfg) = setup();
+        let _s = voiceprint::session::test_guard();
+        let _c = with_cfg(|c| c.voiceprint_confirm = false);
+        let gen = voiceprint::session::start_enroll();
+        let eos = Some(StopReason::EndOfSpeech);
+
+        vp_auto_turn(&store, 3.0, &asr_says("随便说一句话"), auto_done(Purpose::Enroll { gen, retries: 0 }, eos, 2.0));
+        assert_eq!(voiceprint::session::enroll_count(gen), Some(1));
+        assert_eq!(last_notice(), "第二段，请说话");
+        assert_eq!(pending(), Some(Purpose::Enroll { gen, retries: 0 }), "念完下一段的提示就自动开麦");
+        assert_swallowed(&store);
+
+        // 整段 3 s，但端点检测量出的有效语音只有 1 s：不收，重录这一段
+        vp_auto_turn(&store, 3.0, &asr_says("嗯"), auto_done(Purpose::Enroll { gen, retries: 0 }, eos, 1.0));
+        assert_eq!(voiceprint::session::enroll_count(gen), Some(1), "太短的不收");
+        assert_eq!(last_notice(), "这句太短，请再说一遍第二段");
+        assert_eq!(pending(), Some(Purpose::Enroll { gen, retries: 1 }));
+        vp_auto_turn(&store, 3.0, &asr_says("嗯"), auto_done(Purpose::Enroll { gen, retries: 1 }, eos, 1.0));
+        assert_eq!(pending(), Some(Purpose::Enroll { gen, retries: 2 }));
+
+        // 重录 2 次之后还短：结束本次录入，不再自动开麦
+        voiceprint::automic::cancel();
+        vp_auto_turn(&store, 3.0, &asr_says("嗯"), auto_done(Purpose::Enroll { gen, retries: 2 }, eos, 1.0));
+        assert!(last_notice().contains("这次录入先结束"), "{}", last_notice());
+        assert_eq!(pending(), None);
+        assert_eq!(voiceprint::session::current_kind(), voiceprint::session::IntentKind::None);
+        assert_swallowed(&store);
+    }
+
+    /// 录入时一直没开口（5 s 停）：raw 照常提交，按「太短」重录这一段，不转写。
+    #[test]
+    fn auto_enroll_with_no_speech_asks_again_without_transcribing() {
+        use voiceprint::automic::{pending, Purpose, StopReason};
+        let (_g, store, _cfg) = setup();
+        let _s = voiceprint::session::test_guard();
+        let _c = with_cfg(|c| c.voiceprint_confirm = false);
+        let gen = voiceprint::session::start_enroll();
+        let asr = FixedAsr { text: "不该被调用", hook: Box::new(|| panic!("没开口的自动录音不许转写")) };
+        vp_auto_turn(&store, 5.0, &asr, auto_done(Purpose::Enroll { gen, retries: 0 }, Some(StopReason::NoSpeech), 0.0));
+        assert_eq!(raw_count(&store), 1, "raw 照常落盘");
+        assert_eq!(voiceprint::session::enroll_count(gen), Some(0));
+        assert_eq!(last_notice(), "没听到说话，请再说一遍第一段");
+        assert_eq!(pending(), Some(Purpose::Enroll { gen, retries: 1 }));
+        assert_swallowed(&store);
+    }
+
+    /// 验证一次时一直没开口：结束这次验证（意图清掉），不验证。
+    #[test]
+    fn auto_verify_once_with_no_speech_ends_the_verify() {
+        use voiceprint::automic::{Purpose, StopReason};
+        let (_g, store, _cfg) = setup();
+        let _s = voiceprint::session::test_guard();
+        let _c = with_cfg(|c| c.voiceprint_confirm = false);
+        let calls = fake_verifier(passed);
+        let gen = voiceprint::session::start_verify_once();
+        vp_auto_turn(&store, 5.0, &asr_says(""), auto_done(Purpose::VerifyOnce { gen }, Some(StopReason::NoSpeech), 0.0));
+        assert_eq!(calls.get(), 0);
+        assert_eq!(voiceprint::session::current_kind(), voiceprint::session::IntentKind::None);
+        assert_eq!(last_notice(), "没听到说话，这次验证结束了");
+        assert_eq!(voiceprint::automic::pending(), None);
+    }
+
+    /// 口令确认：开关开着时，待确认（本地 / 宿主）问完就念「请说口令确认」并请求自动开麦；
+    /// 开关关着什么都不多做。自动录音没开口：不验证、不执行，待确认保留。
+    #[test]
+    fn passphrase_auto_listen_follows_the_switch_and_silence_keeps_the_pending() {
+        use voiceprint::automic::{pending, Purpose, StopReason};
+        let (_g, store, cfg) = setup();
+        let _s = voiceprint::session::test_guard();
+        let (url, hits) = counting_listener();
+        write_commands(&store, &hook_table(&url));
+
+        // 开关关着：问完不多念、不开麦
+        {
+            let _c = with_cfg(|c| c.voiceprint_confirm = false);
+            assert!(matches!(run_command_turn(&store, &cfg, "记到钩子 买牛奶", HASH), CommandTurn::Asked));
+            assert_eq!(pending(), None);
+            assert!(test_seams::notices().is_empty());
+            drop_pending("下一段");
+        }
+
+        let _c = with_cfg(|c| c.voiceprint_confirm = true);
+        assert!(matches!(run_command_turn(&store, &cfg, "记到钩子 买牛奶", HASH), CommandTurn::Asked));
+        assert_eq!(last_notice(), "请说口令确认");
+        let target = current_pending_target().expect("有待确认");
+        assert!(matches!(target, voiceprint::automic::Target::Local(_)));
+        let pp = Purpose::Passphrase { target };
+        assert_eq!(pending(), Some(pp), "请求带着这一条待确认的身份");
+        assert!(auto_mic_still_wanted(pp));
+        voiceprint::automic::cancel();
+
+        let calls = fake_verifier(passed);
+        vp_auto_turn(&store, 5.0, &asr_says("木头桌子27"), auto_done(pp, Some(StopReason::NoSpeech), 0.0));
+        assert_eq!(calls.get(), 0, "没开口：不验证");
+        assert_eq!(hits_after_settle(&hits), 0);
+        assert!(has_pending(), "待确认保留到过期");
+        assert_eq!(pending(), None, "不再自动开第二次");
+        assert_swallowed(&store);
+        drop_pending("测试结束");
+        assert!(!auto_mic_still_wanted(pp), "待确认没了：不开麦");
+
+        // 宿主 proposal 等确认：同样念并请求自动开麦
+        let fake = Arc::new(host::FakeHost::new());
+        host::attach(fake.clone());
+        test_seams::NOTICES.with(|n| n.borrow_mut().clear());
+        assert!(matches!(run_command_turn(&store, &cfg, "记到钩子 买牛奶", HASH), CommandTurn::Asked));
+        assert!(host::has_awaiting());
+        assert_eq!(last_notice(), "请说口令确认");
+        let host_pp = Purpose::Passphrase { target: voiceprint::automic::Target::Host(host::awaiting_seq().unwrap()) };
+        assert_eq!(pending(), Some(host_pp));
+        assert!(auto_mic_still_wanted(host_pp));
+        host::detach(&cfg);
+    }
+
+    /// High 2：自动录音停下之后的按键（同一下的余波、双击的第二下）当「停」吃掉，
+    /// 不开新录音、不切模式；过了窗口才恢复正常。按键开的麦不受影响。
+    #[test]
+    fn keys_right_after_an_auto_stop_are_swallowed_two_press_sequences() {
+        use hotkey::{Intent, Signal, TapKind};
+        let single = Signal::Tap(TapKind::Single);
+        let double = Signal::Tap(TapKind::Double);
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+
+        // ① 端点检测先停了（t0），用户随后双击：两下都吃掉
+        assert_eq!(route_key(single, false, false, Some(t0), ms(100)), None);
+        assert_eq!(route_key(double, false, false, Some(t0), ms(400)), None, "双击第二下也不开对话录音");
+        // ② 用户在自动录音里双击：第一下停，第二下到时已空闲 → 吃掉
+        assert_eq!(route_key(single, true, true, None, t0), Some(Intent::End));
+        assert_eq!(route_key(double, false, false, Some(ms(50)), ms(300)), None);
+        // 过了窗口：正常开始
+        assert_eq!(
+            route_key(single, false, false, Some(t0), ms(700)),
+            Some(Intent::Begin { set_conversation: Some(false) })
+        );
+        // 从没有自动录音：照旧
+        assert_eq!(route_key(double, false, false, None, t0), Some(Intent::Begin { set_conversation: Some(true) }));
+        assert_eq!(route_key(double, true, false, None, t0), Some(Intent::SwitchToConversation));
+    }
+
+    /// High 3：自动开的麦很短（开麦后马上按键停）也绝不当短按确认——开关关着、有待确认时也不执行。
+    #[test]
+    fn a_very_short_auto_recording_is_never_a_keypress_confirm() {
+        use voiceprint::automic::{Purpose, Target};
+        let (_g, store, cfg) = setup();
+        let _s = voiceprint::session::test_guard();
+        let _c = with_cfg(|c| c.voiceprint_confirm = false);
+        let (url, hits) = counting_listener();
+        write_commands(&store, &hook_table(&url));
+        assert!(matches!(run_command_turn(&store, &cfg, "记到钩子 买牛奶", HASH), CommandTurn::Asked));
+        let gen = voiceprint::session::start_verify_once();
+        let calls = fake_verifier(passed);
+        vp_auto_turn(&store, 0.1, &asr_says(""), auto_done(Purpose::VerifyOnce { gen }, None, 0.0));
+        assert_eq!(hits_after_settle(&hits), 0, "自动录音的按键停止不是确认");
+        assert!(has_pending(), "待确认原样留着");
+        assert_eq!(calls.get(), 0);
+        // 口令那一条也一样：0.1 s、开关关着也不执行
+        let pp = Purpose::Passphrase { target: current_pending_target().unwrap() };
+        assert!(matches!(pp, Purpose::Passphrase { target: Target::Local(_) }));
+        vp_auto_turn(&store, 0.1, &asr_says(""), auto_done(pp, None, 0.0));
+        assert_eq!(hits_after_settle(&hits), 0);
+        assert!(has_pending());
+        drop_pending("测试结束");
+    }
+
+    /// High 4：口令请求带着那一条待确认的身份——换成另一条后不开麦；录完口令时换了，不确认新的那条。
+    #[test]
+    fn a_passphrase_for_a_replaced_pending_confirms_nothing() {
+        use voiceprint::automic::{Purpose, StopReason};
+        let (_g, store, cfg) = setup();
+        let _s = voiceprint::session::test_guard();
+        let _c = with_cfg(|c| c.voiceprint_confirm = true);
+        let (url, hits) = counting_listener();
+        write_commands(&store, &hook_table(&url));
+        run_command_turn(&store, &cfg, "记到钩子 买牛奶", HASH);
+        let old = Purpose::Passphrase { target: current_pending_target().unwrap() };
+        assert!(auto_mic_still_wanted(old));
+        // 等开麦期间来了另一条待确认
+        run_command_turn(&store, &cfg, "记到钩子 买面包", HASH);
+        assert!(!auto_mic_still_wanted(old), "换了一条：旧请求不开麦");
+        let new = Purpose::Passphrase { target: current_pending_target().unwrap() };
+        assert_ne!(old, new);
+        assert!(auto_mic_still_wanted(new));
+
+        // 已经录到了冲着旧那条去的口令：截下，不验证、不执行新那条
+        let calls = fake_verifier(passed);
+        vp_auto_turn(&store, 3.0, &asr_says("木头桌子27"), auto_done(old, Some(StopReason::EndOfSpeech), 2.0));
+        assert_eq!(calls.get(), 0);
+        assert_eq!(hits_after_settle(&hits), 0, "旧口令不确认新的那条");
+        assert!(has_pending(), "新那条还在");
+        assert_eq!(last_notice(), "刚才那条已经换了，这次什么都没执行");
+        assert_swallowed(&store);
+
+        // 验证期间被换掉：通过了也不执行
+        let cfg2 = cfg.clone();
+        let store2 = store::Store::open(store.root()).unwrap();
+        test_seams::set_verify(move |_| {
+            run_command_turn(&store2, &cfg2, "记到钩子 买咖啡", HASH);
+            passed()
+        });
+        vp_auto_turn(&store, 3.0, &asr_says("木头桌子27"), auto_done(new, Some(StopReason::EndOfSpeech), 2.0));
+        assert_eq!(hits_after_settle(&hits), 0, "验证期间换了一条：不执行");
+        assert!(has_pending());
+
+        // 对照：同一条照常确认
+        let cur = Purpose::Passphrase { target: current_pending_target().unwrap() };
+        fake_verifier(passed);
+        vp_auto_turn(&store, 3.0, &asr_says("木头桌子27"), auto_done(cur, Some(StopReason::EndOfSpeech), 2.0));
+        assert_eq!(hits_after_settle(&hits), 1, "是同一条：照常确认执行一次");
+    }
+
+    /// Medium 5：交给声纹（与 ASR）的那份从开口前 100 ms 起，raw 落盘保留全段；临时文件用完即删。
+    #[test]
+    fn auto_enroll_sample_is_trimmed_before_the_onset_but_raw_is_whole() {
+        use voiceprint::automic::{Purpose, StopReason};
+        let (_g, store, _cfg) = setup();
+        let _s = voiceprint::session::test_guard();
+        let _c = with_cfg(|c| c.voiceprint_confirm = false);
+        let gen = voiceprint::session::start_enroll();
+        let mut done = auto_done(Purpose::Enroll { gen, retries: 0 }, Some(StopReason::EndOfSpeech), 2.0);
+        done.onset_secs = Some(1.0);
+        vp_auto_turn(&store, 4.0, &asr_says("随便说一句话"), done);
+        let raw: Vec<_> = std::fs::read_dir(store.root().join("raw/audio"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "wav"))
+            .collect();
+        assert_eq!(raw.len(), 1);
+        let whole = voiceprint::wav::read_wav_16k(raw[0].path()).unwrap();
+        assert_eq!(whole.len(), 64_000, "raw 保留全段 4 s");
+        voiceprint::session::push_sample(gen, vec![]); // 占位，便于取出收下的那段
+        let collected = voiceprint::session::take_collected(gen).unwrap();
+        assert_eq!(collected[0].len(), 64_000 - 14_400, "样本从 0.9 s 起");
+        let trim_dir = store.root().join("derived/.auto-trim");
+        let left = std::fs::read_dir(&trim_dir).map(|it| it.count()).unwrap_or(0);
+        assert_eq!(left, 0, "裁出来的临时 wav 用完即删");
+    }
+
+    /// 开麦那一刻再核对一次：意图换了代 / 已结束，就不开。
+    #[test]
+    fn auto_mic_is_opened_only_for_the_current_intent() {
+        use voiceprint::automic::Purpose;
+        let (_g, _store, _cfg) = setup();
+        let _s = voiceprint::session::test_guard();
+        let _c = with_cfg(|c| c.voiceprint_confirm = false);
+        let gen = voiceprint::session::start_enroll();
+        assert!(auto_mic_still_wanted(Purpose::Enroll { gen, retries: 0 }));
+        assert!(!auto_mic_still_wanted(Purpose::VerifyOnce { gen }));
+        let gen2 = voiceprint::session::start_verify_once();
+        assert!(!auto_mic_still_wanted(Purpose::Enroll { gen, retries: 0 }), "录入已被新意图顶掉");
+        assert!(auto_mic_still_wanted(Purpose::VerifyOnce { gen: gen2 }));
+        voiceprint::session::clear_intent();
+        assert!(!auto_mic_still_wanted(Purpose::VerifyOnce { gen: gen2 }));
     }
 
     /// 本机计数监听：每个连进来的 TCP 连接 +1（http_post 一旦被本地执行就会连过来）。
