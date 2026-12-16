@@ -73,8 +73,9 @@ struct Row {
     at: u64,
 }
 
-/// 读全表（顺带容忍坏行：坏行跳过而不是让整个表不可用，但记一行日志——
-/// 静默跳过会让「为什么没防住重放」查不出原因）。
+/// 读全表。**有一行坏数据就整表不可用（返回 Err）**：跳过坏行等于把那一句从
+/// 防重放表里悄悄删掉（fail open），读不了就不放行——和 `is_used` 对 I/O 错误
+/// 的处理一致。空行（含文件末尾的换行）不算坏行。
 fn read_rows(data_root: &Path) -> Result<Vec<Row>> {
     let p = path_of(data_root);
     let raw = match fs::read_to_string(&p) {
@@ -83,14 +84,15 @@ fn read_rows(data_root: &Path) -> Result<Vec<Row>> {
         Err(e) => return Err(e).with_context(|| format!("读 {} 失败", p.display())),
     };
     let mut rows = Vec::new();
-    for line in raw.lines() {
+    for (no, line) in raw.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
-        match serde_json::from_str::<Row>(line) {
-            Ok(r) => rows.push(r),
-            Err(e) => log::warn!("防重放表里有坏行，跳过: {e}"),
-        }
+        // 只报行号，不把原始行拼进错误：错误链会进日志。
+        let r = serde_json::from_str::<Row>(line).with_context(|| {
+            format!("{} 第 {} 行是坏行，整表不可用", p.display(), no + 1)
+        })?;
+        rows.push(r);
     }
     Ok(rows)
 }
@@ -208,6 +210,26 @@ mod tests {
             0o600,
             "防重放表必须 0600"
         );
+        fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn a_bad_row_makes_the_whole_table_unavailable() {
+        let tmp = crate::testutil::tmpdir("vp-replay-badrow");
+        let dir = tmp.join("voiceprint");
+        fs::create_dir_all(&dir).unwrap();
+        // 一行好行 + 一行坏行：不能跳过坏行继续用，整表 Err（fail closed）
+        let good = Row {
+            h: hash_of(&normalize_for_hash("旧口令")),
+            at: now_unix(),
+        };
+        fs::write(
+            path_of(&tmp),
+            format!("{}\n不是JSON的一行\n", serde_json::to_string(&good).unwrap()),
+        )
+        .unwrap();
+        assert!(is_used(&tmp, "新口令", 30).is_err(), "有坏行 is_used 必须 Err");
+        assert!(mark_used(&tmp, "新口令", 30).is_err(), "有坏行 mark_used 也必须 Err");
         fs::remove_dir_all(&tmp).ok();
     }
 

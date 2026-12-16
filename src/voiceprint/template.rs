@@ -110,6 +110,8 @@ fn digits_spec(seg: &str) -> Option<usize> {
         "八" => 8,
         "九" => 9,
         "十" => 10,
+        "十一" => 11,
+        "十二" => 12,
         other => other.parse::<usize>().ok()?,
     };
     (1..=12).contains(&n).then_some(n)
@@ -436,5 +438,58 @@ mod tests {
     fn empty_text_is_rejected_without_asking() {
         let parts = parse("木头做的物体 + 两位数字").unwrap().unwrap();
         assert!(check(&parts, "", &FixedJudge(true)).unwrap().is_some());
+    }
+
+    #[test]
+    fn wrong_literal_of_the_right_length_is_rejected() {
+        // 「吃饭」+ 三位数字：喝水123 长度对了但固定词不对，绝不能只比长度
+        let t = p("「吃饭」+ 三位数字");
+        assert_eq!(splits(&t, "吃饭123"), vec![Vec::<String>::new()]);
+        assert!(splits(&t, "喝水123").is_empty(), "固定词内容必须逐字比对");
+        assert!(check(&t, "喝水123", &FixedJudge(true)).unwrap().is_some(), "结构不符直接拒");
+    }
+
+    #[test]
+    fn category_judge_error_is_an_err_never_a_pass() {
+        // ErrorJudge 风格：类别判定返回 Err（超时/坏 JSON）时 check 必须返回 Err，
+        // 不能当成「属于」放行
+        struct ErrorCategory;
+        impl CategoryJudge for ErrorCategory {
+            fn belongs(&self, _category: &str, _word: &str) -> Result<bool> {
+                anyhow::bail!("边车没起")
+            }
+        }
+        let t = p("真实的动物 + 两位数字");
+        assert!(check(&t, "猫12", &ErrorCategory).is_err(), "判不了就是判不了，不得当通过");
+        // 只有一个类别段、所有切法都撞上 Err 时也一样
+        let t = p("一种水果 + 两位数字");
+        assert!(check(&t, "苹果12", &ErrorCategory).is_err());
+    }
+
+    #[test]
+    fn text_length_limit_is_enforced_before_asking_the_judge() {
+        let t = p("一种水果 + 两位数字");
+        let ok_len: String = format!("{}12", "果".repeat(MAX_TEXT_CHARS - 2));
+        assert_eq!(check(&t, &ok_len, &FixedJudge(true)).unwrap(), None);
+        // 多一个字：在调模型之前就拒
+        let too_long: String = format!("{}12", "果".repeat(MAX_TEXT_CHARS - 1));
+        let j = Known(vec![], std::cell::Cell::new(0));
+        let r = check(&t, &too_long, &j).unwrap();
+        assert!(r.is_some(), "超长必须拒");
+        assert!(r.unwrap().contains("太长"), "要说明是超长");
+        assert_eq!(j.1.get(), 0, "超长不该调模型");
+    }
+
+    #[test]
+    fn eleven_and_twelve_digit_slots_parse_as_digit_parts() {
+        // 「十一位数字」必须认成数字槽而不是类别（头只认到十时会解析成类别、永远配不上）
+        assert_eq!(p("「开门」+ 十一位数字"), vec![Part::Literal("开门".into()), Part::Digits(11)]);
+        assert_eq!(p("「开门」+ 十二位数"), vec![Part::Literal("开门".into()), Part::Digits(12)]);
+        let t = p("「开门」+ 十一位数字");
+        assert_eq!(splits(&t, "开门12345678901"), vec![Vec::<String>::new()]);
+        assert!(splits(&t, "开门1234567890").is_empty(), "十位不是十一位");
+        let t = p("「开门」+ 十二位数字");
+        assert!(!splits(&t, "开门123456789012").is_empty());
+        assert!(splits(&t, "开门12345678901").is_empty());
     }
 }

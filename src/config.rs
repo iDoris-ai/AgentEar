@@ -1294,6 +1294,24 @@ mod tests {
         assert_eq!(back.voiceprint_replay_days, 7);
     }
 
+    /// 防重放窗口的合法范围是 1..=3650：0 等于关掉防重放，太大防 u64 溢出，都退回默认 30。
+    #[test]
+    fn voiceprint_replay_days_range_is_enforced() {
+        for (raw, want) in [
+            ("0", 30u32),
+            ("3651", 30),
+            ("99999999", 30),
+            ("\"三十\"", 30),
+            ("-5", 30),
+            ("1", 1),
+            ("3650", 3650),
+            ("30", 30),
+        ] {
+            let c: Config = serde_json::from_str(&format!(r#"{{"voiceprint_replay_days": {raw}}}"#)).unwrap();
+            assert_eq!(c.voiceprint_replay_days, want, "输入 {raw} 应得到 {want}");
+        }
+    }
+
     #[test]
     fn roundtrips() {
         let mut c = Config::default();

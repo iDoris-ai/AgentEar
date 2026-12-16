@@ -49,6 +49,8 @@ fn is_numeral_char(c: char) -> bool {
 /// - 开头是「零」且不止一个字（「零七」不是位置计数，是逐字读法 07）
 /// - 两个数字字连续中间没有单位（「三五」→ 逐字读法 35）
 /// - 「零」出现在单位之前（「零百」不合法）
+/// - 单位不按 大→小 排列（「十十」「二十三十」「十百」都不合法：
+///   同一个单位重复、或小单位后面跟大单位，都不是合法的位置计数）
 fn parse_positional(s: &str) -> Option<i64> {
     let chars: Vec<char> = s.chars().collect();
     if chars.is_empty() {
@@ -60,6 +62,7 @@ fn parse_positional(s: &str) -> Option<i64> {
     let mut section: i64 = 0; // 当前千以内累计
     let mut num: i64 = 0;
     let mut have_num = false;
+    let mut last_unit: Option<i64> = None;
     for &c in &chars {
         if let Some(d) = digit_val(c) {
             if have_num {
@@ -75,6 +78,11 @@ fn parse_positional(s: &str) -> Option<i64> {
             num = d;
             have_num = true;
         } else if let Some(u) = unit_val(c) {
+            // 单位必须严格递减：千 > 百 > 十。「十十」「二十三十」里第二个 十 不比前一个小
+            if last_unit.is_some_and(|lu| u >= lu) {
+                return None;
+            }
+            last_unit = Some(u);
             // 「十」前面没数字 = 隐含一（十 → 10，十五 → 15）
             let d = if have_num { num } else { 1 };
             section += d * u;
@@ -201,6 +209,20 @@ mod tests {
         assert_eq!(super::parse_positional("一千零一"), Some(1001));
         assert_eq!(super::parse_positional("两百三十五"), Some(235));
         assert_eq!(super::parse_positional("十"), Some(10));
+    }
+
+    #[test]
+    fn parse_positional_rejects_out_of_order_units() {
+        // 单位必须严格递减：重复单位、小单位后跟大单位都不合法，宁可保留原文
+        assert_eq!(super::parse_positional("十十"), None);
+        assert_eq!(super::parse_positional("二十三十"), None);
+        assert_eq!(super::parse_positional("十百"), None);
+        // 合法的递减不受影响
+        assert_eq!(super::parse_positional("一千零一"), Some(1001));
+        assert_eq!(super::parse_positional("一百一十"), Some(110));
+        assert_eq!(super::parse_positional("二百三十五"), Some(235));
+        assert_eq!(to_arabic("十十"), "十十", "不合法的位置计数原样保留");
+        assert_eq!(to_arabic("二十三十"), "二十三十");
     }
 
     #[test]
