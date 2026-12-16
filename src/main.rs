@@ -1010,7 +1010,11 @@ fn main() -> Result<()> {
                 // 写坏的分段规则当场报出来（不打印规则内容）
                 voiceprint::template::parse(v).context("口令规则写法不对")?;
                 let v = v.to_string();
-                config::update(|c| c.voiceprint_rule = Some(v.clone()));
+                // update 返回 false = 没落盘（磁盘满等）：旧规则还在生效，必须报错非零退出，
+                // 不能打印「已写入」骗用户
+                if !config::update(|c| c.voiceprint_rule = Some(v.clone())) {
+                    anyhow::bail!("口令规则没写进配置（保存 config.json 失败），旧规则仍在生效");
+                }
                 println!(
                     "已写入口令规则（{} 个字）。内容不打印，要看就打开 config.json",
                     v.chars().count()

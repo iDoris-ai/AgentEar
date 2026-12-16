@@ -133,6 +133,20 @@ pub fn verify(
     samples_16k: &[f32],
     transcript: &str,
 ) -> Outcome {
+    verify_with(cfg, data_root, scorer, judge, samples_16k, transcript, replay::mark_used)
+}
+
+/// 和 [`verify`] 同逻辑，但「记入防重放表」走传入的函数——测试里换成假的，
+/// 模拟「拿到锁后发现已被另一个进程用过」（Ok(false)）或「表写不进去」（Err）。
+fn verify_with(
+    cfg: &Config,
+    data_root: &Path,
+    scorer: &dyn VoiceScorer,
+    judge: &dyn RuleJudge,
+    samples_16k: &[f32],
+    transcript: &str,
+    mark_used: fn(&Path, &str, u32) -> Result<bool>,
+) -> Outcome {
     // 前置检查：规则 → 录入 → 模型。都在本地，0 ms，先挡掉最常见的失败
     let rule = match cfg.voiceprint_rule.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(r) => r,
@@ -169,7 +183,9 @@ pub fn verify(
         }
     };
     let score = cosine(&profile.embedding, &embedding);
-    if score < cfg.voiceprint_threshold {
+    // NaN 不能过：损坏的档案（分量溢出成 inf）会让 score 变成 NaN，而 NaN < 阈值是 false，
+    // 会一路放行——非有限分数一律算不像（fail closed）。
+    if !score.is_finite() || score < cfg.voiceprint_threshold {
         return finish(Outcome::VoiceMismatch { score });
     }
 
@@ -202,7 +218,7 @@ pub fn verify(
     }
 
     // 只有全部通过才记入防重放表。记的时候在锁里再查一次：另一个进程可能刚用过这句
-    match replay::mark_used(data_root, &text, cfg.voiceprint_replay_days) {
+    match mark_used(data_root, &text, cfg.voiceprint_replay_days) {
         Ok(true) => finish(Outcome::Passed { score }),
         Ok(false) => finish(Outcome::Replayed { score }),
         Err(e) => {
@@ -460,6 +476,64 @@ mod tests {
         assert_eq!(o.reason_code(), "replay_unavailable");
         assert!(!o.passed());
         assert_eq!(judge.calls.load(Ordering::SeqCst), 0, "读不了表就不该调模型");
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn mark_used_race_reports_replayed_not_passed() {
+        let (tmp, cfg) = setup(1.0);
+        let judge = judge_pass();
+        // 接缝：另一个进程在 is_used 之后、拿锁之前刚用过同一句 → Ok(false)
+        fn lost_race(_: &Path, _: &str, _: u32) -> Result<bool> {
+            Ok(false)
+        }
+        let o = verify_with(&cfg, &tmp, &scorer_same(), &judge, &[0.1; 16000], "你好", lost_race);
+        assert_eq!(o.reason_code(), "replayed", "锁里再查发现已用过必须按重放拒");
+        assert!(!o.passed());
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn mark_used_write_failure_is_replay_unavailable_not_passed() {
+        let (tmp, cfg) = setup(1.0);
+        let judge = judge_pass();
+        // 接缝：防重放表写不进去（磁盘满、权限变更）→ Err，不得放行
+        fn write_fails(_: &Path, _: &str, _: u32) -> Result<bool> {
+            anyhow::bail!("磁盘已满")
+        }
+        let o = verify_with(&cfg, &tmp, &scorer_same(), &judge, &[0.1; 16000], "你好", write_fails);
+        assert_eq!(o.reason_code(), "replay_unavailable", "记不下来就不放行（fail closed）");
+        assert!(!o.passed());
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn non_finite_score_is_a_mismatch_never_a_pass() {
+        // 档案损坏：分量大到平方溢出成 inf，cosine 算出 NaN。NaN >= 阈值是 false，
+        // 若用 `score < 阈值` 判会一路放行——这里必须按不像拒掉。
+        let (tmp, cfg) = setup(2e19);
+        let scorer = FakeScorer { embedding: unit(2e19), fail: false };
+        let judge = judge_pass();
+        let o = verify(&cfg, &tmp, &scorer, &judge, &[0.1; 16000], "你好");
+        assert!(cosine(&unit(2e19), &unit(2e19)).is_nan(), "前置：这组向量确实产生 NaN");
+        assert_eq!(o.reason_code(), "voice_mismatch");
+        assert!(!o.passed());
+        assert_eq!(judge.calls.load(Ordering::SeqCst), 0, "分数不可信不该调 LLM");
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn a_corrupt_replay_row_makes_the_whole_table_unavailable() {
+        let (tmp, cfg) = setup(1.0);
+        // 表里混进一行坏 JSON：整表不可信，不许跳过坏行继续用
+        let dir = tmp.join("voiceprint");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("used.jsonl"), "这不是JSON\n").unwrap();
+        let judge = judge_pass();
+        let o = verify(&cfg, &tmp, &scorer_same(), &judge, &[0.1; 16000], "你好");
+        assert_eq!(o.reason_code(), "replay_unavailable");
+        assert!(!o.passed());
+        assert_eq!(judge.calls.load(Ordering::SeqCst), 0);
         std::fs::remove_dir_all(&tmp).ok();
     }
 
