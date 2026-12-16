@@ -62,3 +62,8 @@
 - [ ] FU-49 · B · src=PR#166 · 2026-12-16 · melo::fetch_async 下载失败没有退避：上游资产变了（sha 不符）或网络持续失败时，每条播报都会重下 167 MB；用户取消也会被下一条播报撤销。加失败退避 + 记住用户取消
 - [ ] FU-50 · C · src=PR#166 · 2026-12-16 · Melo 失败回落 VoxCPM2 前先查停止；回落时保留 start_timeout 类原因；cancel 在最终 hash 期间生效；磁盘预检放到 .unpack 清理之后；tar 子进程登记进退出收尾
 - [ ] FU-51 · B · src=v0.31.0 发版 · 2026-12-16 · scripts/bundle.sh 的 Developer ID 分支不开 hardened runtime / 不加时间戳 / 不带麦克风 entitlement、不签 vendor/bin，公证必失败；现在发版靠手工重签，应收进脚本
+- [ ] FU-52 · B · src=#168 评审 · 2026-12-16 · 自动录音按 `Done.purpose` 路由（Passphrase 绝不落 PassThrough、VerifyOnce/Enroll 只进自己那条），补「开麦与 gate 快照之间清意图 / 清 pending」回归测试
+- [ ] FU-53 · B · src=#168 评审 · 2026-12-16 · 提示语合成/播放期间人工按键：`talk::speak` 取消回调恒 false，提示可能进人工录音；旧提示线程晚 post 可能多开一次 ≤8 s 自动录音——ticket/epoch 在调用线程取好，Begin 记「取消到 ticket N」
+- [ ] FU-54 · B · src=#168 评审 · 2026-12-16 · 输入流卡住时端点器与时长都按样本数计、8 s 上限到不了——加按 started 的墙钟上限
+- [ ] FU-55 · B · src=#168 评审 · 2026-12-16 · 宿主 Play 在自动录音期间仍会放；请求过期但 verify-once 意图仍在时下一次人工录音被当验证；噪声短脉冲凑够 1.5 s 登记下限；ManualToggle 落在吞键窗口被吞；手动接管让重录计数归零
+- [ ] FU-56 · C · src=#168 评审 · 2026-12-16 · `derived/.auto-trim` 临时 wav 在 SIGKILL 后残留（启动时清）；C2 测试无真并发
