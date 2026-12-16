@@ -557,6 +557,20 @@ pub struct Config {
     /// 宿主播报用哪个 TTS 引擎（见 [`BriefingEngine`]）。**默认 `melo`**。
     #[serde(deserialize_with = "lenient_briefing_tts_engine")]
     pub briefing_tts_engine: BriefingEngine,
+
+    /// 自动检查新版本（启动约 30 s 后、之后每 6 小时，见 `update.rs`）。**默认开，缺键 = 开。**
+    /// 关了只是不自动查；菜单「检查更新」仍可手动查。只提示，不自动安装。
+    #[serde(deserialize_with = "lenient_update_check")]
+    pub update_check: bool,
+}
+
+fn default_update_check() -> bool {
+    true
+}
+
+fn lenient_update_check<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).unwrap_or_else(|_| default_update_check()))
 }
 
 fn default_talk_timeout_secs() -> u64 {
@@ -798,6 +812,7 @@ impl Default for Config {
             voiceprint_confirm: false,
             voiceprint_replay_days: default_voiceprint_replay_days(),
             briefing_tts_engine: BriefingEngine::default(),
+            update_check: default_update_check(),
         }
     }
 }
@@ -1249,6 +1264,17 @@ mod tests {
     }
 
     /// 提示音默认开；旧配置缺字段 = 开；值写坏了也回到开，不连累其它字段。
+    #[test]
+    fn update_check_defaults_on_and_is_lenient() {
+        assert!(Config::default().update_check);
+        let c: Config = serde_json::from_str(r#"{"auto_paste": false}"#).unwrap();
+        assert!(c.update_check, "缺键 = 开");
+        let c: Config = serde_json::from_str(r#"{"update_check": "nope"}"#).unwrap();
+        assert!(c.update_check, "坏值退回默认");
+        let c: Config = serde_json::from_str(r#"{"update_check": false}"#).unwrap();
+        assert!(!c.update_check);
+    }
+
     #[test]
     fn record_cue_defaults_on_and_is_lenient() {
         assert!(Config::default().record_cue);

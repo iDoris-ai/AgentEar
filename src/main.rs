@@ -42,6 +42,9 @@ mod input_timings;
 mod timings;
 mod translate;
 mod tray;
+// 自更新（发现新版 + 点一下更新）。App Store 版由 App Store 管更新，整个编译掉。
+#[cfg(not(feature = "app-store"))]
+mod update;
 // 声纹引擎（CAM++ ONNX，纯 Rust）。接入在下一个 PR。
 #[allow(dead_code)]
 mod voiceprint;
@@ -85,7 +88,7 @@ struct AutoRec {
 const KNOWN_FLAGS: &[&str] = &[
     "--a3-socket", "--a3-token-file", "--action", "--add-command", "--add-command-wav",
     "--agent24-pair", "--agent24-startup", "--ask", "--asr-backend", "--asr-bench", "--body",
-    "--briefing-say", "--classify", "--commands", "--confirm", "--cue", "--cue-wav", "--debug-keys",
+    "--briefing-say", "--check-update", "--classify", "--commands", "--confirm", "--cue", "--cue-wav", "--debug-keys",
     "--diagnose", "--fetch-melo", "--fetch-qwen3", "--fetch-thai", "--gap-ms", "--help", "--hold", "--host", "--json", "--lang",
     "--last", "--mas-probe", "--mas-probe-run", "--match-command", "--name", "--no-auto-paste",
     "--no-stream", "--only", "--rate", "--reindex", "--repeat", "--replay-kb", "--reply",
@@ -101,6 +104,7 @@ const USAGE: &str = "用法: agentear [子命令]\n\
   --version, -V            打印版本\n\
   --help, -h               打印本说明\n\
   --diagnose               环境自检（权限、音频设备、ASR 依赖）\n\
+  --check-update           查一次 GitHub 上有没有新版本，只打印结果（不安装）\n\
   --transcribe <wav>       离线转写（--lang th|auto）\n\
   --talk-turn <wav>        完整一轮对话（ASR -> LLM -> TTS）\n\
   --ask <文字> / --say <文字>   文字问答 / 只测 TTS\n\
@@ -168,6 +172,12 @@ fn main() -> Result<()> {
     // 信号处理**在所有子命令之前**就装上：`--transcribe` 这类命令在常驻模式下也会
     // 拉起 speech-server，被 Ctrl+C / kill 打断时要把它一起收掉（守护进程之后会再装一次，幂等）。
     sidecar::install_signal_handlers();
+
+    // 只查不装：没有无人确认的 CLI 安装入口（装只能从菜单点）。不需要 ASR、不读配置。
+    if args.iter().any(|a| a == "--check-update") {
+        std::process::exit(check_update_cli());
+    }
+
     let vendor = vendor_root()?;
     log::debug!("vendor 目录: {}", vendor.display());
 
@@ -1655,6 +1665,13 @@ fn main() -> Result<()> {
     // 这里不用传参数。
     std::thread::spawn(launch_agent::apply);
 
+    // 自更新：清上次更新留下的残留，并在约 30 s 后开始定时查新版本（只提示，不自动装）。
+    #[cfg(not(feature = "app-store"))]
+    {
+        update::set_data_root(data_root.clone());
+        update::start_daemon();
+    }
+
     // Agent24 附着（T6.1.2）：配对过就起连接守护（后台线程，连不上按 §5.6 退避）；
     // 没配对就什么都不做——独立版零行为变化。
     a3_pair::start(data_root.clone());
@@ -1698,6 +1715,42 @@ fn main() -> Result<()> {
 
     log::debug!("主线程进入 AppKit 事件循环……");
     tray::run(mtm)
+}
+
+/// `--check-update`：查一次、打印结果。查到了（不管有没有新版）exit 0，查不到 exit 1。
+fn check_update_cli() -> i32 {
+    #[cfg(feature = "app-store")]
+    {
+        println!("App Store 版由 App Store 管理更新");
+        0
+    }
+    #[cfg(not(feature = "app-store"))]
+    {
+        let cur = update::current_version();
+        println!("当前版本 v{cur}");
+        let r = update::fetch_latest_json().and_then(|j| update::parse_release(&j, cur));
+        match r {
+            Ok(update::Check::UpToDate { latest }) => println!("已是最新（GitHub 最新 release：{latest}）"),
+            Ok(update::Check::Newer(rel)) => {
+                println!("有新版本 v{}", rel.version);
+                match &rel.asset {
+                    Ok(a) => println!("  安装包 {}（{:.0} MB，sha256 {}…）", a.name, a.bytes as f64 / 1e6, &a.sha256[..12]),
+                    Err(e) => println!("  ⚠️ 没有可校验的安装包：{e}"),
+                }
+                match update::current_capability() {
+                    update::Capability::Possible(app) => {
+                        println!("  可就地更新 {}：从菜单栏「更新到 v{}」安装", app.display(), rel.version)
+                    }
+                    other => println!("  不能就地更新（{other:?}）：到 {} 下载", update::RELEASES_PAGE),
+                }
+            }
+            Err(e) => {
+                println!("查不到：{e}");
+                return 1;
+            }
+        }
+        0
+    }
 }
 
 /// 启动日志里打印的那份配置：口令规则只说设没设，不打印内容（#164 评审 N2）。

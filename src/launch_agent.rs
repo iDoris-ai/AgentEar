@@ -62,7 +62,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-const LABEL: &str = "ai.idoris.agentear";
+pub(crate) const LABEL: &str = "ai.idoris.agentear";
 
 /// 一条可执行文件路径是不是"值得写进开机自启配置"的那种：真正、稳定的
 /// `.app` bundle（不是开发时的裸二进制，不是 App Translocation 的临时
