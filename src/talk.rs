@@ -2709,14 +2709,14 @@ pub fn talk_lang_for_style(key: &str) -> Option<TalkLang> {
     }
 }
 
-/// 边车在方言档下**只用方言名当 instruct、不拼语气**（`services/tts/backends.py`
-/// 的 `DIALECT_STYLES`）。菜单据此把语气项灰掉并注明。`taiwan` 不在其中。
 /// 方言档固定用的音色名（`assets/talk-voices/清亮女声.wav`）。
 ///
 /// 真正换音色的是 TTS 边车（`services/tts/backends.py` 的 `DIALECT_VOICE`，两边要一致）；
 /// 这里只给菜单用：音色库里有它、又选着方言时，「音色」标题注明方言固定用它。
 pub const DIALECT_VOICE: &str = "清亮女声";
 
+/// 边车在方言档下**只用方言名当 instruct、不拼语气**（`services/tts/backends.py`
+/// 的 `DIALECT_STYLES`）。菜单据此把语气项灰掉并注明。`taiwan` 不在其中。
 pub fn tone_ignored_for_style(key: &str) -> bool {
     matches!(key, "yue" | "henan" | "sichuan" | "shandong" | "dongbei" | "tianjin" | "minnan")
 }
