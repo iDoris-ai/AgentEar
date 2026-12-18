@@ -772,17 +772,20 @@ fn populate(menu: &NSMenu, mtm: MainThreadMarker, target: &MenuTarget) {
     // 音色：**扫描音色库目录**（用户丢一个自己的 wav+json 进去就能选），
     // 目录里没有时给一项「(无)」——不能给空子菜单，那看起来像坏了。
     let voices = list_voices(&cfg, &store_root());
+    // 方言档边车固定用 `DIALECT_VOICE` 克隆（库里有才换）：标题注明，不让「选了男声却是女声」静默发生。
+    let voice_fixed = tone_ignored && voices.iter().any(|v| v == crate::talk::DIALECT_VOICE);
     let voice_item = item(
         mtm,
         target,
         &format!(
-            "{}: {}",
+            "{}: {}{}",
             i18n::t(lang, Key::VoiceSection),
             voices
                 .iter()
                 .find(|v| Some(v.as_str()) == cfg.tts_voice.as_deref())
                 .cloned()
-                .unwrap_or_else(|| i18n::t(lang, Key::VoiceDefault).to_string())
+                .unwrap_or_else(|| i18n::t(lang, Key::VoiceDefault).to_string()),
+            if voice_fixed { i18n::t(lang, Key::VoiceFixedByDialect) } else { "" }
         ),
         -1,
         false,

@@ -253,6 +253,30 @@ class SayBackend:
 #: **不在这里**——它照常拼语气。正文改写成方言用词在 Rust 侧做（`src/dialect.rs`）。
 DIALECT_STYLES = frozenset({"yue", "henan", "sichuan", "shandong", "dongbei", "tianjin", "minnan"})
 
+#: 方言档固定用的音色（`assets/talk-voices/清亮女声.wav`），jason 2026-12-18 人耳验收。
+#:
+#: ⚠️ **方言档不能用普通话参考克隆**：用「女声」（普通话参考）克隆时，东北 / 粤 / 河南 / 天津 /
+#: 闽南全被拉回普通话（实测，cfg 2/3/4 与 5 秒短参考都试过，只有四川话勉强）；
+#: 不给参考时方言正宗，但官方文档明说「每次随机一个音色」，固定随机种子也拦不住（实测）。
+#: 解法：先用音色设计（`年轻女性，声音自然清亮，东北话`）抽到一段 jason 认可的东北话女声，
+#: 再拿它当**唯一**参考去克隆普通话和各方言——同一个人、方言不被压掉（7 种 × 2 遍人耳通过）。
+#: 库里没有这条时退回用户选的音色（行为同以前），不报错。
+DIALECT_VOICE = "清亮女声"
+
+#: 方言档的 cfg_value（默认 2.0）。上面那轮验收用的就是 3.0：越大越听控制指令（方言名）。
+DIALECT_CFG = 3.0
+
+#: 其他档的 cfg_value——mlx_audio / 官方的默认值，不动。
+DEFAULT_CFG = 2.0
+
+
+def voice_and_cfg_for_style(style, entries, entry):
+    """方言档 → 固定 `DIALECT_VOICE`（库里有才换）+ `DIALECT_CFG`；其余原样 + 默认 cfg。"""
+    if style in DIALECT_STYLES:
+        return entries.get(DIALECT_VOICE, entry), DIALECT_CFG
+    return entry, DEFAULT_CFG
+
+
 #: MLX 缓冲缓存的上限（256 MB）。
 #:
 #: **为什么是 256 MB**：合成一次 48 kHz 十几秒的音频，中间张量在几百 MB 量级；
@@ -588,14 +612,17 @@ class VoxCpm2Backend:
     def synthesize(self, text, lang, voice=None, style=None, tone=None):
         if lang not in SUPPORTED_LANGS:
             raise TTSError(400, "lang must be exactly one of: zh, en, th.")
-        entry = self.voices.get(voice)
-        if self.voices.entries and entry is None:
-            raise TTSError(400, f"unknown voice {voice!r}; known: {sorted(self.voices.entries)}")
-        if voice and voice not in self.voices.entries:
-            raise TTSError(400, f"unknown voice {voice!r}; known: {sorted(self.voices.entries)}")
         style = style or self.default_style
         if style not in STYLE_INSTRUCTS:
             raise TTSError(400, f"unknown style {style!r}; known: {sorted(STYLE_INSTRUCTS)}")
+        # 方言档反正换成 DIALECT_VOICE：配置里的音色已改名 / 删掉也不该让方言 400。
+        dialect_override = style in DIALECT_STYLES and DIALECT_VOICE in self.voices.entries
+        entry = self.voices.get(None if dialect_override else voice)
+        if not dialect_override:
+            if self.voices.entries and entry is None:
+                raise TTSError(400, f"unknown voice {voice!r}; known: {sorted(self.voices.entries)}")
+            if voice and voice not in self.voices.entries:
+                raise TTSError(400, f"unknown voice {voice!r}; known: {sorted(self.voices.entries)}")
         tone = tone or self.default_tone
         if tone not in TONE_INSTRUCTS:
             raise TTSError(400, f"unknown tone {tone!r}; known: {sorted(TONE_INSTRUCTS)}")
@@ -775,6 +802,10 @@ class VoxCpm2Backend:
             instruct = STYLE_INSTRUCTS[style]
         else:
             instruct = f"{TONE_INSTRUCTS[tone]}，{STYLE_INSTRUCTS[style]}"
+        # 方言档换成固定的方言音色 + 更高 cfg（见 `DIALECT_VOICE` 的注释）。
+        library = getattr(self, "voices", None)
+        entries = library.entries if library is not None else {}
+        entry, cfg_value = voice_and_cfg_for_style(style, entries, entry)
 
         # `.get("name")` 不是 `entry["name"]`——虽然 VoiceLibrary 建的每个 entry
         # 都带 "name"，正常运行时不可能触发 KeyError，但防御性地不假设调用方
@@ -786,7 +817,8 @@ class VoxCpm2Backend:
                 import refcache
 
                 audio, sample_rate = refcache.generate_with_cache(
-                    self._model, cached, text, instruct, self.MAX_TOKENS
+                    self._model, cached, text, instruct, self.MAX_TOKENS,
+                    cfg_value=cfg_value,
                 )
                 _release_mlx_cache()
                 return audio, sample_rate or self.sample_rate
@@ -807,9 +839,9 @@ class VoxCpm2Backend:
                     "**不覆盖原生调用卡死/挂起的情况**——那种失败走的是 "
                     "synthesize() 自己的 timeout，不经过这里"
                 )
-        return self._generate_uncached(text, instruct, entry)
+        return self._generate_uncached(text, instruct, entry, cfg_value)
 
-    def _generate_uncached(self, text, instruct, entry):
+    def _generate_uncached(self, text, instruct, entry, cfg_value=DEFAULT_CFG):
         """Collect every segment of the generator into one waveform.
 
         ``mlx_audio``'s ``generate`` is a **generator**, not a call returning one
@@ -836,6 +868,7 @@ class VoxCpm2Backend:
                 ref_audio=ref_audio,
                 ref_text=ref_text,
                 instruct=instruct,
+                cfg_value=cfg_value,
             ):
                 audio = getattr(segment, "audio", None)
                 if audio is None:

@@ -602,6 +602,67 @@ class RefCacheWiringTests(unittest.TestCase):
             self.assertIs(mock_generate.call_args_list[1].args[1], sentinel, "第二次调用应该复用同一份缓存对象，不是重建的")
             self.assertEqual(fake.calls, [], "两次都该走缓存路径，一次都不该落到未缓存的 model.generate()")
 
+    def test_a_dialect_uses_the_fixed_dialect_voice_and_a_higher_cfg(self):
+        """方言档：不管选的是哪个音色，都换成 `DIALECT_VOICE` 克隆，cfg = `DIALECT_CFG`。
+
+        用普通话参考克隆会把方言压回普通话（jason 2026-12-18 人耳）；不给参考又每句换人。
+        """
+        names = ("男声", "女声", backends.DIALECT_VOICE)
+        with voice_library_dir(names) as voices_dir:
+            backend, fake = voxcpm2_backend(voices_dir=voices_dir)
+            backend.synthesize("今儿个嘎嘎冷", "zh", voice="男声", style="dongbei")
+            backend.synthesize("明天八点开会", "zh", voice="男声", style="zh")
+        dialect, mandarin = fake.calls
+        self.assertTrue(str(dialect["kwargs"]["ref_audio"]).endswith(f"{backends.DIALECT_VOICE}.wav"))
+        self.assertEqual(dialect["kwargs"]["cfg_value"], backends.DIALECT_CFG)
+        self.assertTrue(str(mandarin["kwargs"]["ref_audio"]).endswith("男声.wav"), "普通话照旧用选的音色")
+        self.assertEqual(mandarin["kwargs"]["cfg_value"], backends.DEFAULT_CFG)
+
+    def test_a_dialect_on_the_cached_path_also_gets_the_dialect_voice_and_cfg(self):
+        names = ("男声", backends.DIALECT_VOICE)
+        with voice_library_dir(names) as voices_dir:
+            backend, fake = voxcpm2_backend(voices_dir=voices_dir)
+            import refcache
+
+            sentinel = object()
+            backend._ref_cache[backends.DIALECT_VOICE] = sentinel
+            with patch.object(refcache, "generate_with_cache", return_value=([0.0], 48000)) as mock_generate:
+                backend.synthesize("今儿个嘎嘎冷", "zh", voice="男声", style="dongbei")
+            self.assertIs(mock_generate.call_args.args[1], sentinel)
+            self.assertEqual(mock_generate.call_args.kwargs["cfg_value"], backends.DIALECT_CFG)
+            self.assertEqual(fake.calls, [])
+
+    def test_a_dialect_without_the_dialect_voice_keeps_the_chosen_voice(self):
+        """库里没有方言音色（老音色库、自定义目录）→ 行为同以前，不报错。"""
+        with voice_library_dir() as voices_dir:
+            backend, fake = voxcpm2_backend(voices_dir=voices_dir)
+            backend.synthesize("今儿个嘎嘎冷", "zh", voice="女声", style="dongbei")
+        self.assertTrue(str(fake.calls[0]["kwargs"]["ref_audio"]).endswith("女声.wav"))
+        self.assertEqual(fake.calls[0]["kwargs"]["cfg_value"], backends.DIALECT_CFG)
+
+    def test_a_dialect_still_works_when_the_configured_voice_is_gone(self):
+        names = ("女声", backends.DIALECT_VOICE)
+        with voice_library_dir(names) as voices_dir:
+            backend, fake = voxcpm2_backend(voices_dir=voices_dir)
+            backend.synthesize("今儿个嘎嘎冷", "zh", voice="被删掉的音色", style="dongbei")
+            self.assertTrue(str(fake.calls[0]["kwargs"]["ref_audio"]).endswith(f"{backends.DIALECT_VOICE}.wav"))
+            self.assertEqual(fake.calls[0]["kwargs"]["cfg_value"], 3.0, "验收用的就是 3.0")
+            with self.assertRaises(backends.TTSError):
+                backend.synthesize("明天开会", "zh", voice="被删掉的音色", style="zh")
+
+    def test_taiwan_is_an_accent_not_a_dialect_and_keeps_the_chosen_voice(self):
+        names = ("女声", backends.DIALECT_VOICE)
+        with voice_library_dir(names) as voices_dir:
+            backend, fake = voxcpm2_backend(voices_dir=voices_dir)
+            backend.synthesize("明天八点开会", "zh", voice="女声", style="taiwan")
+        self.assertTrue(str(fake.calls[0]["kwargs"]["ref_audio"]).endswith("女声.wav"))
+        self.assertEqual(fake.calls[0]["kwargs"]["cfg_value"], backends.DEFAULT_CFG)
+
+    def test_the_dialect_voice_ships_in_the_repo(self):
+        root = Path(__file__).resolve().parents[2] / "assets" / "talk-voices"
+        self.assertTrue((root / f"{backends.DIALECT_VOICE}.wav").is_file())
+        self.assertTrue((root / f"{backends.DIALECT_VOICE}.json").is_file())
+
     def test_unknown_voice_has_no_cache_entry_to_use(self):
         # `entry` 为 None（音色库为空）时，缓存分支必须整个跳过而不是报错。
         backend, fake = voxcpm2_backend()

@@ -1,0 +1,7 @@
+{
+  "voice": "清亮女声",
+  "ref_text": "哎呀妈呀，这天儿老冷了，你赶紧整件大棉袄穿上，嘎嘎冷！",
+  "instruct": "年轻女性，声音自然清亮，东北话",
+  "source": "VoxCPM2-8bit 音色设计自举（mx.random.seed(7)），不是真人录音；jason 2026-12-18 人耳选定：拿它当唯一参考克隆普通话 + 7 种方言，同一个人、方言不被压掉",
+  "use": "方言档固定用它（services/tts/backends.py DIALECT_VOICE），cfg_value 3.0"
+}
