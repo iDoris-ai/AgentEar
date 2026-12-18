@@ -249,7 +249,9 @@ class SayBackend:
 #: （`language-id` 只到语言级，区分不了中文内部方言）。所以这里的每一条
 #: 都只是「让模型朝那个方向走」，**必须在文档里写明未经人耳验收**。
 #: 这几种是**方言**：文档要求控制指令只写方言名，且正文必须是方言本身。
-DIALECT_STYLES = frozenset({"yue", "henan", "sichuan", "shandong", "dongbei", "tianjin"})
+#: `minnan`（闽南话）是官方列出的方言；`taiwan`（台湾腔）不是官方方言，当口音处理，
+#: **不在这里**——它照常拼语气。正文改写成方言用词在 Rust 侧做（`src/dialect.rs`）。
+DIALECT_STYLES = frozenset({"yue", "henan", "sichuan", "shandong", "dongbei", "tianjin", "minnan"})
 
 #: MLX 缓冲缓存的上限（256 MB）。
 #:
@@ -334,6 +336,9 @@ STYLE_INSTRUCTS = {
     "shandong": "山东话",
     "dongbei": "东北话",
     "tianjin": "天津话",
+    "minnan": "闽南话",
+    # 不是官方方言：当口音处理，照常拼语气（不在 DIALECT_STYLES 里）。
+    "taiwan": "台湾腔",
     "en": "English",
     "en-gb": "British English",
     "en-us": "American English",

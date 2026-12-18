@@ -496,6 +496,11 @@ pub struct Config {
     /// 能量起伏 0.0736；加情绪描述后是 5.57 / 0.1196（+58%/+62%），而且更快。
     #[serde(deserialize_with = "lenient")]
     pub tts_tone: String,
+    /// 播放语速（菜单「说话 → 语速」）：所有 AgentEar 的 TTS 播放都走 `afplay -r`。
+    /// **默认 1.0，缺键 / 非数字 = 1.0**；使用时夹在 [`TTS_RATE_MIN`, `TTS_RATE_MAX`]（[`clamp_tts_rate`]）。
+    /// 宿主 speak 显式带 `rate` 时以宿主为准。
+    #[serde(deserialize_with = "lenient_tts_rate")]
+    pub tts_rate: f32,
     /// 是否启用语音指令表（`<数据目录>/commands.json`）。
     ///
     /// **默认开**：命中的指令在本地 0ms 执行、不走模型；**没命中的照常走对话**，
@@ -627,6 +632,28 @@ fn default_tts_style() -> String {
 
 fn default_tts_tone() -> String {
     "warm".to_string()
+}
+
+/// 语速下限 / 上限（`afplay -r`）。
+pub const TTS_RATE_MIN: f32 = 0.9;
+pub const TTS_RATE_MAX: f32 = 1.3;
+
+/// 把配置里的语速夹到可用区间；非有限值（NaN / inf）一律 1.0。
+pub fn clamp_tts_rate(rate: f32) -> f32 {
+    if rate.is_finite() {
+        rate.clamp(TTS_RATE_MIN, TTS_RATE_MAX)
+    } else {
+        1.0
+    }
+}
+
+fn default_tts_rate() -> f32 {
+    1.0
+}
+
+fn lenient_tts_rate<'de, D: Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_f64().map(|n| n as f32).unwrap_or_else(default_tts_rate))
 }
 
 fn default_kb_enabled() -> bool {
@@ -799,6 +826,7 @@ impl Default for Config {
             tts_voices_dir: None,
             tts_style: default_tts_style(),
             tts_tone: default_tts_tone(),
+            tts_rate: default_tts_rate(),
             talk_autostart: default_autostart(),
             talk_llm_start_command: Vec::new(),
             talk_tts_start_command: Vec::new(),
@@ -1369,6 +1397,24 @@ mod tests {
     }
 
     /// 播报引擎：缺键 = melo，未知值 / 类型不对 = melo，两个合法值往返不变，坏值不连累别的字段。
+    #[test]
+    fn tts_rate_defaults_to_one_and_is_clamped() {
+        assert_eq!(Config::default().tts_rate, 1.0);
+        let c: Config = serde_json::from_str(r#"{"retention_days": 7}"#).unwrap();
+        assert_eq!(c.tts_rate, 1.0, "缺键 = 1.0");
+        let c: Config = serde_json::from_str(r#"{"tts_rate": "快", "retention_days": 7}"#).unwrap();
+        assert_eq!(c.tts_rate, 1.0, "非数字 = 1.0");
+        assert_eq!(c.retention_days, 7, "坏的语速不连累别的字段");
+        let c: Config = serde_json::from_str(r#"{"tts_rate": 1.2}"#).unwrap();
+        assert!((c.tts_rate - 1.2).abs() < 1e-6);
+        assert_eq!(clamp_tts_rate(0.5), TTS_RATE_MIN);
+        assert_eq!(clamp_tts_rate(2.0), TTS_RATE_MAX);
+        assert_eq!(clamp_tts_rate(f32::NAN), 1.0);
+        assert_eq!(clamp_tts_rate(1.0), 1.0);
+        let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert!((back.tts_rate - 1.2).abs() < 1e-6);
+    }
+
     #[test]
     fn briefing_tts_engine_defaults_to_melo_and_is_lenient() {
         assert_eq!(Config::default().briefing_tts_engine, BriefingEngine::Melo);
