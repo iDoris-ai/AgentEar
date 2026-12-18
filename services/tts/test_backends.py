@@ -640,6 +640,16 @@ class RefCacheWiringTests(unittest.TestCase):
         self.assertTrue(str(fake.calls[0]["kwargs"]["ref_audio"]).endswith("女声.wav"))
         self.assertEqual(fake.calls[0]["kwargs"]["cfg_value"], backends.DIALECT_CFG)
 
+    def test_a_dialect_still_works_when_the_configured_voice_is_gone(self):
+        names = ("女声", backends.DIALECT_VOICE)
+        with voice_library_dir(names) as voices_dir:
+            backend, fake = voxcpm2_backend(voices_dir=voices_dir)
+            backend.synthesize("今儿个嘎嘎冷", "zh", voice="被删掉的音色", style="dongbei")
+            self.assertTrue(str(fake.calls[0]["kwargs"]["ref_audio"]).endswith(f"{backends.DIALECT_VOICE}.wav"))
+            self.assertEqual(fake.calls[0]["kwargs"]["cfg_value"], 3.0, "验收用的就是 3.0")
+            with self.assertRaises(backends.TTSError):
+                backend.synthesize("明天开会", "zh", voice="被删掉的音色", style="zh")
+
     def test_taiwan_is_an_accent_not_a_dialect_and_keeps_the_chosen_voice(self):
         names = ("女声", backends.DIALECT_VOICE)
         with voice_library_dir(names) as voices_dir:

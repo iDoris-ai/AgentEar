@@ -612,14 +612,17 @@ class VoxCpm2Backend:
     def synthesize(self, text, lang, voice=None, style=None, tone=None):
         if lang not in SUPPORTED_LANGS:
             raise TTSError(400, "lang must be exactly one of: zh, en, th.")
-        entry = self.voices.get(voice)
-        if self.voices.entries and entry is None:
-            raise TTSError(400, f"unknown voice {voice!r}; known: {sorted(self.voices.entries)}")
-        if voice and voice not in self.voices.entries:
-            raise TTSError(400, f"unknown voice {voice!r}; known: {sorted(self.voices.entries)}")
         style = style or self.default_style
         if style not in STYLE_INSTRUCTS:
             raise TTSError(400, f"unknown style {style!r}; known: {sorted(STYLE_INSTRUCTS)}")
+        # 方言档反正换成 DIALECT_VOICE：配置里的音色已改名 / 删掉也不该让方言 400。
+        dialect_override = style in DIALECT_STYLES and DIALECT_VOICE in self.voices.entries
+        entry = self.voices.get(None if dialect_override else voice)
+        if not dialect_override:
+            if self.voices.entries and entry is None:
+                raise TTSError(400, f"unknown voice {voice!r}; known: {sorted(self.voices.entries)}")
+            if voice and voice not in self.voices.entries:
+                raise TTSError(400, f"unknown voice {voice!r}; known: {sorted(self.voices.entries)}")
         tone = tone or self.default_tone
         if tone not in TONE_INSTRUCTS:
             raise TTSError(400, f"unknown tone {tone!r}; known: {sorted(TONE_INSTRUCTS)}")

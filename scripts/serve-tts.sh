@@ -46,11 +46,22 @@ fi
 # 只补这一条缺的，别的文件一概不动（setup-talk.sh 的「已存在就不覆盖」照旧）。
 # 补进去之后「音色」菜单也能选到它：普通话选它，就和方言是同一个人。
 DIALECT_VOICE_NAME="清亮女声"
+# wav、json 任一已存在（含悬空链接）就整对跳过——不覆盖用户的文件。
+# 先拷到同目录临时名再 mv：拷到一半被杀不会留下一个「已存在」的坏 wav 让以后永远跳过。
+DV_SRC="${ROOT}/assets/talk-voices/${DIALECT_VOICE_NAME}"
+DV_DST="${VOICES_DIR}/${DIALECT_VOICE_NAME}"
 if [ -d "${VOICES_DIR}" ] && [ "${VOICES_DIR}" != "${ROOT}/assets/talk-voices" ] \
-  && [ ! -e "${VOICES_DIR}/${DIALECT_VOICE_NAME}.wav" ] \
-  && [ -f "${ROOT}/assets/talk-voices/${DIALECT_VOICE_NAME}.wav" ]; then
-  cp "${ROOT}/assets/talk-voices/${DIALECT_VOICE_NAME}.wav" "${ROOT}/assets/talk-voices/${DIALECT_VOICE_NAME}.json" "${VOICES_DIR}/" \
-    && echo "音色库补上方言音色：${VOICES_DIR}/${DIALECT_VOICE_NAME}.wav"
+  && [ -f "${DV_SRC}.wav" ] && [ -f "${DV_SRC}.json" ] \
+  && [ ! -e "${DV_DST}.wav" ] && [ ! -L "${DV_DST}.wav" ] \
+  && [ ! -e "${DV_DST}.json" ] && [ ! -L "${DV_DST}.json" ]; then
+  DV_TMP="${VOICES_DIR}/.agentear-dialect-voice.$$"
+  if cp "${DV_SRC}.json" "${DV_TMP}.json" && cp "${DV_SRC}.wav" "${DV_TMP}.wav" \
+    && mv -n "${DV_TMP}.json" "${DV_DST}.json" && mv -n "${DV_TMP}.wav" "${DV_DST}.wav"; then
+    echo "音色库补上方言音色：${DV_DST}.wav"
+  else
+    echo "⚠️ 方言音色没补进音色库（${VOICES_DIR}），方言档照旧用选的音色" >&2
+  fi
+  rm -f "${DV_TMP}.json" "${DV_TMP}.wav"
 fi
 # 钉哪一条。默认 `female_zh_02`（实测挑的那条：F0 174.5 Hz、半音起伏 4.22）。
 # 只有它真在库里时才钉——否则一钉就是 400，用户听到的是「没声音」。
@@ -95,7 +106,10 @@ if [ "$BACKEND" = "voxcpm2" ] && [ -d "$VOICES_DIR" ]; then
     #
     # 失败方向要选对：**宁可音色挑错，也不能没声音**（挑错能听见、能改；
     # 起不来是静默的——日志里只有一行 shell 报错）。
-    FALLBACK="$(ls "${VOICES_DIR}"/*.wav 2>/dev/null | head -1 | xargs -I{} basename {} .wav)"
+    # 方言音色是启动时补进来的，不参与隐式兜底（否则只有「男声」的老库会被悄悄换成它）；
+    # 库里只剩它时才用它。
+    FALLBACK="$(ls "${VOICES_DIR}"/*.wav 2>/dev/null | xargs -I{} basename {} .wav | grep -vx "${DIALECT_VOICE_NAME}" | head -1 || true)"
+    [ -n "${FALLBACK}" ] || FALLBACK="$(ls "${VOICES_DIR}"/*.wav 2>/dev/null | head -1 | xargs -I{} basename {} .wav || true)"
     if [ -n "${FALLBACK}" ]; then
       EXTRA+=(--voice "${FALLBACK}")
       echo "⚠️ 音色库里没有「${VOICE}」（${VOICES_DIR}），改用第一条：${FALLBACK}" >&2
