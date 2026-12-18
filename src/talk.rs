@@ -403,6 +403,11 @@ pub trait TtsEngine: Send + Sync {
     fn endpoint(&self) -> Option<&str> {
         None
     }
+    /// 是否要整段正文一次合成（方言改写要整段，逐句改写既慢又会和流式回答
+    /// 同时抢本机 LLM）。为真时对话回答不走句子级流水线。
+    fn wants_whole_text(&self) -> bool {
+        false
+    }
 }
 
 /// 走 `services/tts` 的 HTTP 边车（默认 VoxCPM2-4bit）。
@@ -417,6 +422,8 @@ pub struct HttpTts {
     voice: Option<String>,
     style: String,
     tone: String,
+    /// 方言正文改写（`crate::dialect`）：中文正文合成前先改成方言用词。None = 不改。
+    rewriter: Option<(Arc<dyn LlmEngine>, &'static str)>,
 }
 
 impl HttpTts {
@@ -428,7 +435,14 @@ impl HttpTts {
             voice: None,
             style: "zh".to_string(),
             tone: "warm".to_string(),
+            rewriter: None,
         }
+    }
+
+    /// 带上方言改写引擎（`crate::dialect::engine_for`）。
+    pub fn with_rewriter(mut self, rewriter: Option<(Arc<dyn LlmEngine>, &'static str)>) -> Self {
+        self.rewriter = rewriter;
+        self
     }
 
     /// 带上音色 / 语系 / 语气（都来自配置，菜单改了下一轮生效）。
@@ -449,7 +463,20 @@ impl TtsEngine for HttpTts {
         Some(&self.url)
     }
 
+    fn wants_whole_text(&self) -> bool {
+        self.rewriter.is_some()
+    }
+
     fn synthesize(&self, text: &str, lang: TalkLang) -> Result<Vec<u8>> {
+        // 方言：中文正文先改成方言用词（失败用原文，见 `crate::dialect`）。
+        let rewritten;
+        let text = match &self.rewriter {
+            Some((llm, target)) if lang == TalkLang::Zh && has_han(text) => {
+                rewritten = crate::dialect::rewrite_or_original(llm.as_ref(), target, text);
+                rewritten.as_str()
+            }
+            _ => text,
+        };
         // 每次真的去请求都记一笔使用：宿主按需拉起的边车靠这个空闲计时，
         // 长对话不会在两句之间被收掉。请求还在飞的时候回收线程会让开。
         let _use = TtsInflight::enter();
@@ -473,6 +500,11 @@ impl TtsEngine for HttpTts {
         validate_wav(&bytes)?;
         Ok(bytes)
     }
+}
+
+/// 有没有汉字（CJK 统一表意文字基本区）。
+fn has_han(text: &str) -> bool {
+    text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
 }
 
 /// 零依赖保底：macOS 的 `say` + `afconvert`（ADR-0007 §4.2 表格里 TTS 那一格）。
@@ -776,12 +808,7 @@ fn slot_says_playing<T>(slot: std::sync::LockResult<std::sync::MutexGuard<'_, Op
 }
 
 impl Player {
-    /// 写临时文件并起 `afplay`，**不阻塞**。等价于 [`Self::start_at`] 且 rate = 1.0。
-    pub fn start(wav_bytes: &[u8]) -> Result<Self> {
-        Self::start_at(wav_bytes, 1.0)
-    }
-
-    /// 同 [`start`]。`rate` 与 1.0 的差大于 0.001 时给 afplay 加 `-r <rate> -q 1`。
+    /// 写临时文件并起 `afplay`，**不阻塞**。`rate` 与 1.0 的差大于 0.001 时给 afplay 加 `-r <rate> -q 1`。
     ///
     /// `afplay -h`（本机 Audio File Play 2.0）原文：
     ///
@@ -837,8 +864,24 @@ impl Drop for Player {
 /// 之后，这里的循环会在下一次轮询发现句柄已经不在了并正常返回——
 /// **被打断不是错误**：调用方拿到的是一个明显短于音频总长的时长，
 /// 这正是打断延迟可以直接量出来的地方。
+///
+/// 语速取配置里的 `tts_rate`（菜单「说话 → 语速」，默认 1.0 = 与原来相同的命令行）。
 pub fn play_blocking(wav_bytes: &[u8]) -> Result<Duration> {
-    drive_player(Player::start(wav_bytes)?)
+    play_blocking_at(wav_bytes, configured_rate())
+}
+
+/// 配置里的播放语速（夹在 0.9–1.3；缺省 1.0）。宿主 speak 显式带 `rate` 时以宿主为准。
+pub fn configured_rate() -> f32 {
+    crate::config::clamp_tts_rate(crate::config::get().tts_rate)
+}
+
+/// 这一次播放的语速：显式给了（宿主 speak 的 `rate`）就用它、夹进同一区间；
+/// 非有限值或 ≤0 当没给，退回 `fallback`（配置的语速）。
+pub fn effective_rate(explicit: Option<f32>, fallback: impl FnOnce() -> f32) -> f32 {
+    match explicit {
+        Some(r) if r.is_finite() && r > 0.0 => crate::config::clamp_tts_rate(r),
+        _ => fallback(),
+    }
 }
 
 /// 同 [`play_blocking`]，按 `rate` 倍速播放。
@@ -920,7 +963,8 @@ impl Engines {
                     Arc::new(CurlAudio),
                     cfg.talk_timeout_secs,
                 )
-                .with_voice(cfg.tts_voice.clone(), cfg.tts_style.clone(), cfg.tts_tone.clone()),
+                .with_voice(cfg.tts_voice.clone(), cfg.tts_style.clone(), cfg.tts_tone.clone())
+                .with_rewriter(crate::dialect::engine_for(cfg)),
             ),
         };
         Self { llm, tts }
@@ -2600,10 +2644,14 @@ pub const STYLE_OPTIONS: &[(&str, &str, &str, &str)] = &[
     ("shandong", "山东话", "Shandong", "ซานตง"),
     ("dongbei", "东北话", "Northeastern", "ตงเป่ย"),
     ("tianjin", "天津话", "Tianjin", "เทียนจิน"),
+    // 闽南话是 VoxCPM2 官方方言；台湾腔不是，当口音（边车照常拼语气）。
+    ("minnan", "闽南语（台语）", "Hokkien (Taiwanese)", "ฮกเกี้ยน (ไต้หวัน)"),
+    ("taiwan", "台湾腔国语", "Taiwanese Mandarin", "จีนกลางสำเนียงไต้หวัน"),
     ("en", "英语", "English", "อังกฤษ"),
-    ("en-gb", "英式英语", "British English", "อังกฤษบริเตน"),
-    ("en-us", "美式英语", "American English", "อังกฤษอเมริกัน"),
-    ("en-ca", "加拿大英语", "Canadian English", "อังกฤษแคนาดา"),
+    // 英语口音只对英文正文有效：中文回答选了它听不出区别，名字里写明。
+    ("en-gb", "英式英语（英文内容）", "British English (English text)", "อังกฤษบริเตน (ข้อความอังกฤษ)"),
+    ("en-us", "美式英语（英文内容）", "American English (English text)", "อังกฤษอเมริกัน (ข้อความอังกฤษ)"),
+    ("en-ca", "加拿大英语（英文内容）", "Canadian English (English text)", "อังกฤษแคนาดา (ข้อความอังกฤษ)"),
     ("th", "泰语", "Thai", "ไทย"),
 ];
 
@@ -2621,10 +2669,30 @@ pub const LANGUAGE_STYLES: &[&str] = &["zh", "en", "th"];
 /// ⚠️ **方言靠正文、不靠这一项**：官方 usage guide 的 Dialect tips 写着
 /// 「write the target text in that dialect's own vocabulary and expressions」——
 /// 同一个 `(四川话)` 下，正文是地道四川话才出四川腔，正文是普通话就还是普通话。
-/// 这一栏只是**开关**。CLI/文档里不要写成「选了四川话就会说四川话」。
+/// 这一栏本身只是**开关**；中文方言 / 台湾腔在合成前由 `crate::dialect` 用本机 LLM
+/// 把正文改成方言用词（失败退回原文）。方言地不地道没有人耳验收过。
 pub const DIALECT_STYLES: &[&str] = &[
-    "yue", "henan", "sichuan", "shandong", "dongbei", "tianjin", "en-gb", "en-us", "en-ca",
+    "yue", "henan", "sichuan", "shandong", "dongbei", "tianjin", "minnan", "taiwan", "en-gb",
+    "en-us", "en-ca",
 ];
+
+/// 菜单「说话 → 语言 / 方言」选了某一项时，对话回答的语言跟着切（`talk_lang`）：
+/// 中文方言 / 台湾腔 → 中文；英语口音 → 英文；泰语 → 泰文。不认识的键返回 `None`。
+pub fn talk_lang_for_style(key: &str) -> Option<TalkLang> {
+    match key {
+        "zh" | "yue" | "henan" | "sichuan" | "shandong" | "dongbei" | "tianjin" | "minnan"
+        | "taiwan" => Some(TalkLang::Zh),
+        "en" | "en-gb" | "en-us" | "en-ca" => Some(TalkLang::En),
+        "th" => Some(TalkLang::Th),
+        _ => None,
+    }
+}
+
+/// 边车在方言档下**只用方言名当 instruct、不拼语气**（`services/tts/backends.py`
+/// 的 `DIALECT_STYLES`）。菜单据此把语气项灰掉并注明。`taiwan` 不在其中。
+pub fn tone_ignored_for_style(key: &str) -> bool {
+    matches!(key, "yue" | "henan" | "sichuan" | "shandong" | "dongbei" | "tianjin" | "minnan")
+}
 
 /// 按 key 找 `STYLE_OPTIONS` 里的下标（菜单 tag 要用它）。
 pub fn style_index(key: &str) -> Option<usize> {
@@ -2826,9 +2894,26 @@ pub fn answer(engines: &Engines, cfg: &crate::config::Config, user_text: &str, l
 }
 
 /// 合成 + 播放，返回播放时长。
+///
+/// 合成期间按了录音键（[`stop_playback`] 让 [`stop_epoch`] 变了）就不开播，返回 0 时长——
+/// 方言改写 + 合成可能要十几秒，播晚了会录进用户的下一句（确认问句、声纹提示都走这里）。
 pub fn speak(engines: &Engines, text: &str, lang: TalkLang) -> Result<Duration> {
-    speak_then(engines, text, lang, &|| false, &mut || {})
+    let epoch = stop_epoch();
+    speak_then(engines, text, lang, &|| stop_epoch() != epoch, &mut || {})
 }
+
+/// 整段回答在合成 / 推理期间被用户按键作废了（没开播）。调用方据此不当成失败、
+/// 也不推进到 `Speaking` 相。
+#[derive(Debug)]
+pub struct Superseded;
+
+impl std::fmt::Display for Superseded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "用户已经开始下一句，这一轮的回答作废、不播")
+    }
+}
+
+impl std::error::Error for Superseded {}
 
 /// 同 [`speak`]，但在**合成成功、即将播放**时调一次 `on_begin`。
 ///
@@ -2841,7 +2926,7 @@ pub fn speak_then(
     cancelled: &dyn Fn() -> bool,
     on_begin: &mut dyn FnMut(),
 ) -> Result<Duration> {
-    speak_then_at(engines, text, lang, cancelled, on_begin, 1.0)
+    speak_then_at(engines, text, lang, cancelled, on_begin, configured_rate())
 }
 
 /// 同 [`speak_then`]，播放用 `rate` 倍速。`rate` = 1.0 时与 [`play_blocking`] 相同。
@@ -2901,12 +2986,32 @@ pub fn answer_and_speak_streamed(
     // `Speaking`——流式下这一刻回答还没写完，过了这一刻再推就晚了。
     on_first_audio: &mut dyn FnMut(),
 ) -> Result<(String, Duration)> {
-    if !engines.llm.streams() {
-        // 引擎不支持流式：老老实实走老路，行为与 v0.9.0 完全一致。
+    if !engines.llm.streams() || engines.tts.wants_whole_text() {
+        // 引擎不支持流式（或 TTS 要整段正文，例如方言改写）：走整句路径。
+        // 推理 / 改写 / 合成可能要十几秒：期间用户按了录音键（停止计数或录音序号变了）
+        // 就作废这一轮——不开播、不进 `Speaking` 相，返回 [`Superseded`]。
+        let (epoch, seq) = (stop_epoch(), recording_seq());
+        let superseded = || stop_epoch() != epoch || recording_seq() != seq;
         let reply = answer(engines, cfg, user_text, lang)?;
         crate::timings::mark(crate::timings::Stage::LlmDone);
-        on_first_audio();
-        let played = speak(engines, &reply, lang)?;
+        if superseded() {
+            return Err(Superseded.into());
+        }
+        let mut began = false;
+        let played = speak_then_at(
+            engines,
+            &reply,
+            lang,
+            &superseded,
+            &mut || {
+                began = true;
+                on_first_audio();
+            },
+            configured_rate(),
+        )?;
+        if !began {
+            return Err(Superseded.into());
+        }
         return Ok((reply, played));
     }
 
@@ -4335,8 +4440,8 @@ mod tests {
         assert_eq!(
             keys,
             vec![
-                "zh", "yue", "henan", "sichuan", "shandong", "dongbei", "tianjin", "en",
-                "en-gb", "en-us", "en-ca", "th"
+                "zh", "yue", "henan", "sichuan", "shandong", "dongbei", "tianjin", "minnan",
+                "taiwan", "en", "en-gb", "en-us", "en-ca", "th"
             ],
             "改了这里就必须同时改 services/tts/backends.py 的 STYLE_INSTRUCTS"
         );
@@ -4361,6 +4466,130 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 合成期间用户按了录音键：整句路径不开播、不进 Speaking（不调 on_first_audio），
+    /// 返回 `Superseded`。TTS 是假的，测试里不出声。
+    #[test]
+    fn whole_text_branch_is_superseded_by_a_key_press_during_synthesis() {
+        let _g = crate::host::test_guard();
+        struct Llm;
+        impl LlmEngine for Llm {
+            fn name(&self) -> &'static str {
+                "fake"
+            }
+            fn reply(&self, _: &str, _: &str, _: TalkLang) -> Result<String> {
+                Ok("明天晴，二十度左右".into())
+            }
+        }
+        struct PressDuringSynth(bool);
+        impl TtsEngine for PressDuringSynth {
+            fn name(&self) -> &'static str {
+                "fake"
+            }
+            fn synthesize(&self, _: &str, _: TalkLang) -> Result<Vec<u8>> {
+                if self.0 {
+                    note_recording_started(); // 等价于按下录音键开始下一句
+                } else {
+                    stop_playback();
+                }
+                let mut wav = b"RIFF".to_vec();
+                wav.extend_from_slice(&[0u8; 40]);
+                wav[8..12].copy_from_slice(b"WAVE");
+                Ok(wav)
+            }
+            fn wants_whole_text(&self) -> bool {
+                true
+            }
+        }
+        for via_seq in [true, false] {
+            let engines = Engines { llm: Arc::new(Llm), tts: Arc::new(PressDuringSynth(via_seq)) };
+            let mut began = false;
+            let r = answer_and_speak_streamed(
+                &engines,
+                &crate::config::Config::default(),
+                "明天天气怎么样",
+                TalkLang::Zh,
+                &mut || began = true,
+            );
+            let err = r.expect_err("被作废的一轮不该返回成功");
+            assert!(err.is::<Superseded>(), "{err:#}");
+            assert!(!began, "没开播就不能推进到 Speaking");
+        }
+        // speak()（确认问句 / 声纹提示）同样：合成期间停止计数变了就不播，返回 0 时长。
+        let engines = Engines { llm: Arc::new(Llm), tts: Arc::new(PressDuringSynth(false)) };
+        assert_eq!(speak(&engines, "请确认", TalkLang::Zh).unwrap(), Duration::ZERO);
+    }
+
+    #[test]
+    fn explicit_rate_is_clamped_or_falls_back() {
+        assert_eq!(effective_rate(None, || 1.1), 1.1);
+        assert_eq!(effective_rate(Some(1.2), || 1.0), 1.2);
+        assert_eq!(effective_rate(Some(5.0), || 1.0), crate::config::TTS_RATE_MAX);
+        assert_eq!(effective_rate(Some(0.5), || 1.0), crate::config::TTS_RATE_MIN);
+        assert_eq!(effective_rate(Some(f32::NAN), || 1.1), 1.1);
+        assert_eq!(effective_rate(Some(0.0), || 1.1), 1.1);
+        assert_eq!(effective_rate(Some(-1.0), || 1.1), 1.1);
+    }
+
+    #[test]
+    fn language_menu_maps_to_talk_lang() {
+        assert_eq!(talk_lang_for_style("zh"), Some(TalkLang::Zh));
+        assert_eq!(talk_lang_for_style("en"), Some(TalkLang::En));
+        assert_eq!(talk_lang_for_style("th"), Some(TalkLang::Th));
+        for k in ["yue", "henan", "sichuan", "shandong", "dongbei", "tianjin", "minnan", "taiwan"] {
+            assert_eq!(talk_lang_for_style(k), Some(TalkLang::Zh), "中文方言 {k} → 中文回答");
+        }
+        for k in ["en-gb", "en-us", "en-ca"] {
+            assert_eq!(talk_lang_for_style(k), Some(TalkLang::En), "英语口音 {k} → 英文回答");
+        }
+        for opt in STYLE_OPTIONS {
+            assert!(talk_lang_for_style(opt.0).is_some(), "{} 必须有对应的回答语言", opt.0);
+        }
+        assert_eq!(talk_lang_for_style("klingon"), None);
+    }
+
+    /// 与 `services/tts/backends.py` 的 `DIALECT_STYLES` 对齐（那边方言档不拼语气）。
+    #[test]
+    fn tone_is_ignored_only_for_sidecar_dialects() {
+        let ignored: Vec<&str> = STYLE_OPTIONS.iter().map(|o| o.0).filter(|k| tone_ignored_for_style(k)).collect();
+        assert_eq!(
+            ignored,
+            vec!["yue", "henan", "sichuan", "shandong", "dongbei", "tianjin", "minnan"],
+            "改这里就必须同时改 backends.py 的 DIALECT_STYLES"
+        );
+    }
+
+    #[test]
+    fn http_tts_rewrites_chinese_text_for_a_dialect() {
+        struct Echo(std::sync::Mutex<String>);
+        impl AudioTransport for Echo {
+            fn post_json_bytes(&self, _url: &str, body: &str, _t: u64) -> Result<Vec<u8>> {
+                *self.0.lock().unwrap() = body.to_string();
+                let mut wav = b"RIFF".to_vec();
+                wav.extend_from_slice(&[0u8; 40]);
+                wav[8..12].copy_from_slice(b"WAVE");
+                Ok(wav)
+            }
+        }
+        struct Fake;
+        impl LlmEngine for Fake {
+            fn name(&self) -> &'static str {
+                "fake"
+            }
+            fn reply(&self, _: &str, _: &str, _: TalkLang) -> Result<String> {
+                Ok("咋整啊".into())
+            }
+        }
+        let transport = Arc::new(Echo(std::sync::Mutex::new(String::new())));
+        let tts = HttpTts::new("http://127.0.0.1:1", transport.clone(), 1)
+            .with_rewriter(Some((Arc::new(Fake), "东北话")));
+        assert!(tts.wants_whole_text());
+        tts.synthesize("怎么办啊", TalkLang::Zh).unwrap();
+        assert!(transport.0.lock().unwrap().contains("咋整啊"));
+        // 英文正文不改
+        tts.synthesize("hello", TalkLang::En).unwrap();
+        assert!(transport.0.lock().unwrap().contains("hello"));
     }
 
     #[test]

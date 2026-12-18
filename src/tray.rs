@@ -240,6 +240,10 @@ const TAG_MODE_BASE: isize = 500;
 const TAG_TRANSLATE_BASE: isize = 550;
 const TAG_STYLE_BASE: isize = 600;
 const TAG_TONE_BASE: isize = 700;
+/// 说话 → 语速：750 + `RATE_OPTIONS` 下标（落在语气段 700.. 的空档里，`TONE_OPTIONS.get` 取不到）。
+const TAG_RATE_BASE: isize = 750;
+/// 语速选项（`tts_rate`）。1.0 是默认，命令行与原来相同。
+const RATE_OPTIONS: [f32; 5] = [0.9, 1.0, 1.1, 1.2, 1.3];
 const TAG_VOICE_BASE: isize = 800;
 /// 音色 tag 的区间宽度：`800..900`。**音色最多列 100 条**——再多就会撞进
 /// `TAG_ASR_ENGINE_BASE`（900）/ `TAG_QWEN3_DL_BASE`（950），点音色变成切识别引擎。
@@ -681,6 +685,10 @@ fn populate(menu: &NSMenu, mtm: MainThreadMarker, target: &MenuTarget) {
     // 两栏写的是同一个 `tts_style`，只是把 12 项按用途切开——
     // 方言是高频低门槛的尝试项，混在语言里会让人找不到。
     let mut speech_sections: Vec<Retained<NSMenuItem>> = Vec::new();
+    // 播报默认走 MeloTTS：它不看音色 / 方言 / 语气，只认语速——顶部写明，免得以为菜单坏了。
+    if cfg.briefing_tts_engine == config::BriefingEngine::Melo {
+        speech_sections.push(item(mtm, target, i18n::t(lang, Key::MeloSpeechNote), -1, false));
+    }
     for (section, keys) in [
         (Key::StyleSection, crate::talk::LANGUAGE_STYLES),
         (Key::DialectSection, crate::talk::DIALECT_STYLES),
@@ -705,8 +713,19 @@ fn populate(menu: &NSMenu, mtm: MainThreadMarker, target: &MenuTarget) {
                 .collect(),
         );
         speech_sections.push(sub);
+        // 选了中文方言 / 台湾腔：正文改写靠理解层 Ornith（不自动拉起），写在「方言」下面。
+        if section == Key::DialectSection && crate::dialect::target_for_style(&cfg.tts_style).is_some() {
+            speech_sections.push(item(mtm, target, i18n::t(lang, Key::DialectNeedsOrnith), -1, false));
+        }
     }
-    let tone_item = item(mtm, target, i18n::t(lang, Key::ToneSection), -1, false);
+    // 方言档边车只用方言名当 instruct、不拼语气：语气项灰掉并在标题里注明，不再静默无效。
+    let tone_ignored = crate::talk::tone_ignored_for_style(&cfg.tts_style);
+    let tone_title = if tone_ignored {
+        format!("{}{}", i18n::t(lang, Key::ToneSection), i18n::t(lang, Key::ToneIgnoredByDialect))
+    } else {
+        i18n::t(lang, Key::ToneSection).to_string()
+    };
+    let tone_item = item(mtm, target, &tone_title, -1, false);
     tone_item.setEnabled(true);
     submenu(
         mtm,
@@ -715,12 +734,36 @@ fn populate(menu: &NSMenu, mtm: MainThreadMarker, target: &MenuTarget) {
             .iter()
             .enumerate()
             .map(|(i, opt)| {
-                item(
+                let it = item(
                     mtm,
                     target,
                     crate::talk::option_label(opt, lang),
                     TAG_TONE_BASE + i as isize,
                     cfg.tts_tone == opt.0,
+                );
+                if tone_ignored {
+                    it.setEnabled(false);
+                }
+                it
+            })
+            .collect(),
+    );
+    let rate_item = item(mtm, target, i18n::t(lang, Key::RateSection), -1, false);
+    rate_item.setEnabled(true);
+    let current_rate = config::clamp_tts_rate(cfg.tts_rate);
+    submenu(
+        mtm,
+        &rate_item,
+        RATE_OPTIONS
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                item(
+                    mtm,
+                    target,
+                    &format!("{r:.1}×"),
+                    TAG_RATE_BASE + i as isize,
+                    (current_rate - r).abs() < 0.01,
                 )
             })
             .collect(),
@@ -773,6 +816,7 @@ fn populate(menu: &NSMenu, mtm: MainThreadMarker, target: &MenuTarget) {
     // 顺序：先「说话用什么音色」→ 再「怎么说」（语言/方言/语气）。
     // 音色在最前面，因为那是用户最常改的一项。
     speech_sections.push(tone_item);
+    speech_sections.push(rate_item);
     speech_sections.push(voice_item);
     submenu(mtm, &speech_item, speech_sections);
     menu.addItem(&speech_item);
@@ -1254,6 +1298,12 @@ fn translate_menu_entries(lang: Lang, current: config::InputTranslate) -> Vec<(S
         .collect()
 }
 
+/// 语速菜单的 tag → 语速。
+fn rate_for_tag(tag: isize) -> Option<f32> {
+    let index = tag.checked_sub(TAG_RATE_BASE)?;
+    usize::try_from(index).ok().and_then(|i| RATE_OPTIONS.get(i).copied())
+}
+
 fn translate_for_tag(tag: isize) -> Option<config::InputTranslate> {
     let index = tag.checked_sub(TAG_TRANSLATE_BASE)?;
     usize::try_from(index)
@@ -1390,10 +1440,23 @@ fn handle(tag: isize, mtm: MainThreadMarker) {
         crate::set_input_translate(t);
         return;
     }
-    // 语系 / 语气 / 音色：都只是改配置，下一轮生效（不需要重启任何东西）。
+    // 语速 / 语系 / 语气 / 音色：都只是改配置，下一轮生效（不需要重启任何东西）。
+    // 语速先判：它的 tag 落在语气段的空档里。
+    if let Some(rate) = rate_for_tag(tag) {
+        config::update(|c| c.tts_rate = rate);
+        log::info!("语速：{rate:.1}");
+        return;
+    }
     if let Some(i) = tag.checked_sub(TAG_STYLE_BASE) {
         if let Some(opt) = crate::talk::STYLE_OPTIONS.get(i as usize) {
-            config::update(|c| c.tts_style = opt.0.to_string());
+            // 对话回答的语言跟着切：中文方言 / 台湾腔 → 中文，英语口音 → 英文。
+            let talk_lang = crate::talk::talk_lang_for_style(opt.0);
+            config::update(|c| {
+                c.tts_style = opt.0.to_string();
+                if let Some(l) = talk_lang {
+                    c.talk_lang = l;
+                }
+            });
             log::info!("语系：{}（{}）", opt.1, opt.0);
             return;
         }
@@ -3036,6 +3099,21 @@ mod tests {
         }
         assert_eq!(translate_for_tag(TAG_MODE_BASE), None);
         assert_eq!(translate_for_tag(TAG_STYLE_BASE), None);
+    }
+
+    #[test]
+    fn rate_tags_decode_and_stay_out_of_tone_and_style() {
+        assert_eq!(rate_for_tag(TAG_RATE_BASE + 1), Some(1.0));
+        assert_eq!(rate_for_tag(TAG_RATE_BASE + RATE_OPTIONS.len() as isize), None);
+        assert_eq!(rate_for_tag(TAG_TONE_BASE), None);
+        for i in 0..RATE_OPTIONS.len() as isize {
+            let tag = TAG_RATE_BASE + i;
+            assert!(crate::talk::TONE_OPTIONS.get((tag - TAG_TONE_BASE) as usize).is_none());
+            assert!(crate::talk::STYLE_OPTIONS.get((tag - TAG_STYLE_BASE) as usize).is_none());
+            assert!(voice_index_for_tag(tag).is_none());
+            let r = RATE_OPTIONS[i as usize];
+            assert_eq!(config::clamp_tts_rate(r), r, "菜单里的语速必须在可用区间内");
+        }
     }
 
     #[test]

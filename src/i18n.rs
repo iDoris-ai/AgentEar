@@ -163,6 +163,14 @@ pub enum Key {
     BriefingVoiceMelo,
     /// 「播报声音」下拉框：VoxCPM2（即现有对话 TTS，音色更好、可选方言）。
     BriefingVoiceVoxCpm2,
+    /// 说话 → 语速（`tts_rate`，afplay -r）。
+    RateSection,
+    /// 说话 → 语气：当前选了方言时附在标题后（方言档边车不拼语气）。
+    ToneIgnoredByDialect,
+    /// 说话菜单顶部的提示行：播报引擎是 MeloTTS 时哪些项不生效。
+    MeloSpeechNote,
+    /// 说话 → 方言下面的提示行：选了中文方言 / 台湾腔时，正文改写靠理解层模型。
+    DialectNeedsOrnith,
 }
 
 /// 设置窗口里 Agent24 连接状态那一行（T6.1.2）。每个状态都要说清**下一步该做什么**。
@@ -416,6 +424,25 @@ pub fn t(lang: Lang, key: Key) -> &'static str {
             "VoxCPM2 (better voice, dialects)",
             "VoxCPM2（音色更好，可选方言）",
             "VoxCPM2 (เสียงดีกว่า เลือกสำเนียงได้)",
+        ),
+        K::RateSection => pick(lang, "Speed", "语速", "ความเร็วเสียง"),
+        K::ToneIgnoredByDialect => pick(
+            lang,
+            " (no effect with a dialect)",
+            "（选了方言时不生效）",
+            " (ไม่มีผลเมื่อเลือกสำเนียงท้องถิ่น)",
+        ),
+        K::DialectNeedsOrnith => pick(
+            lang,
+            "Needs the understanding model (Ornith 9B) running, otherwise read as Mandarin",
+            "需要理解层模型（Ornith 9B）在跑，否则按普通话念",
+            "ต้องเปิดโมเดลเข้าใจภาษา (Ornith 9B) ไว้ ไม่เช่นนั้นจะอ่านเป็นจีนกลาง",
+        ),
+        K::MeloSpeechNote => pick(
+            lang,
+            "Briefings use MeloTTS: voice / dialect / tone don't apply, speed does",
+            "播报用 MeloTTS 时：音色 / 方言 / 语气不生效，语速生效",
+            "การอ่านสรุปใช้ MeloTTS: เสียง / สำเนียง / โทนไม่มีผล ความเร็วมีผล",
         ),
     }
 }
@@ -727,7 +754,7 @@ fn update_fail_reason(lang: Lang, f: crate::update::FailReason) -> &'static str 
 mod tests {
     use super::*;
 
-    const ALL_KEYS: [Key; 57] = [
+    const ALL_KEYS: [Key; 61] = [
         Key::TranslateSection,
         Key::TranslateOff,
         Key::TranslateEn,
@@ -785,6 +812,10 @@ mod tests {
         Key::BriefingVoiceSection,
         Key::BriefingVoiceMelo,
         Key::BriefingVoiceVoxCpm2,
+        Key::RateSection,
+        Key::ToneIgnoredByDialect,
+        Key::MeloSpeechNote,
+        Key::DialectNeedsOrnith,
     ];
 
     /// 每个状态、每种语言都有字，且按钮文字和状态对得上

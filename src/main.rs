@@ -18,6 +18,7 @@ mod commands;
 mod correct;
 mod cue;
 mod deliver;
+mod dialect;
 mod host;
 mod hotkey;
 mod i18n;
@@ -4114,6 +4115,15 @@ fn answer_out_loud_inner(cfg: &config::Config, heard: &str, lang: talk::TalkLang
     });
     let (reply, played) = match piped {
         Ok(v) => v,
+        Err(e) if e.is::<talk::Superseded>() => {
+            // 用户在推理 / 合成期间已经按键开始下一句：这一轮没开播（没进 Speaking）。
+            // 转写照样记一轮（没有回答），再把会话推到 Listening 给正在录的那一句。
+            log::info!("{e}");
+            let tm = timings::finish("interrupted");
+            host::emit("turn", host::turn_payload_with_timings("idle", turn_no, tm.as_ref()));
+            superseded_session_steps(heard);
+            return;
+        }
         Err(e) => {
             log::error!("通话没拿到回答（LLM 或 TTS 边车起了吗？）: {e:#}");
             println!("（这一轮没说出来，详见日志）");
@@ -4188,6 +4198,15 @@ fn answer_out_loud_inner(cfg: &config::Config, heard: &str, lang: talk::TalkLang
             log::info!("{s}");
         }
     }
+}
+
+/// 整段回答被下一句作废时的会话收尾：记下这一轮（没有回答），再开下一轮。
+/// 正在录的新一句在按键时 `begin_turn` 撞上 Thinking 被拒了，这里补上。
+fn superseded_session_steps(heard: &str) {
+    if let Some(Err(e)) = with_session(|s| s.turn_ready(heard, None)) {
+        log::warn!("通话会话记录失败: {e}");
+    }
+    let _ = with_session(|s| s.begin_turn());
 }
 
 /// launchd 的 job label，`scripts/bundle.sh` 与 plist 里保持一致。

@@ -2125,7 +2125,7 @@ impl TtsEngine for MeloOrVoxcpm {
 
 fn play_melo(s: &SpeakCmd, melo: crate::melo::MeloTts, on_begin: &mut dyn FnMut()) -> PlayOutcome {
     let vox_cfg = voxcpm_cfg(s);
-    let rate = s.rate.unwrap_or(1.0);
+    let rate = talk::effective_rate(s.rate, talk::configured_rate);
     let lang = speak_lang(s);
     let epoch = talk::stop_epoch();
     let mut engines = talk::Engines::from_config(&vox_cfg);
@@ -2169,10 +2169,10 @@ fn voxcpm_cfg(s: &SpeakCmd) -> crate::config::Config {
 
 /// 现有 VoxCPM2 路径：TTS 没在跑就按对话模式那套逻辑拉起来，再合成，
 /// 走 `talk::play_blocking_at`（可被按键掐断）。`tone` 有值时盖过配置里的语气，
-/// 只改这一次合成用的配置副本；`rate` 传给播放，缺省 1.0。
+/// 只改这一次合成用的配置副本；`rate` 传给播放，缺省用菜单语速（`tts_rate`，默认 1.0）。
 fn play_voxcpm(s: &SpeakCmd, on_begin: &mut dyn FnMut()) -> PlayOutcome {
     let cfg = voxcpm_cfg(s);
-    let rate = s.rate.unwrap_or(1.0);
+    let rate = talk::effective_rate(s.rate, talk::configured_rate);
     let lang = speak_lang(s);
     // 开始等边车之前记下停止计数：等待 / 合成期间收到停止，醒来后不再开播。
     let epoch = talk::stop_epoch();

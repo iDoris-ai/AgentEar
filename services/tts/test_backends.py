@@ -156,7 +156,7 @@ class ContractWithRustTests(unittest.TestCase):
         self.assertEqual(
             sorted(backends.STYLE_INSTRUCTS),
             sorted(["zh", "yue", "henan", "sichuan", "shandong", "dongbei", "tianjin",
-                    "en", "en-gb", "en-us", "en-ca", "th"]),
+                    "minnan", "taiwan", "en", "en-gb", "en-us", "en-ca", "th"]),
         )
 
     def test_tone_keys_match_the_app(self):
@@ -193,6 +193,16 @@ class ContractWithRustTests(unittest.TestCase):
         instruct = fake.calls[0]["kwargs"].get("instruct", "")
         self.assertEqual(instruct.strip(), backends.STYLE_INSTRUCTS["yue"])
         self.assertNotIn(backends.TONE_INSTRUCTS["lively"], instruct, instruct)
+
+    def test_taiwan_accent_keeps_the_tone(self):
+        """`taiwan` 不是官方方言，当口音处理：语气照常进 instruct。"""
+        self.assertNotIn("taiwan", backends.DIALECT_STYLES)
+        self.assertIn("minnan", backends.DIALECT_STYLES)
+        backend, fake = voxcpm2_backend()
+        backend.synthesize("hi", "zh", tone="lively", style="taiwan")
+        instruct = fake.calls[0]["kwargs"].get("instruct", "")
+        self.assertIn(backends.TONE_INSTRUCTS["lively"], instruct, instruct)
+        self.assertIn(backends.STYLE_INSTRUCTS["taiwan"], instruct, instruct)
 
     def test_every_dialect_style_takes_the_bare_name_branch(self):
         """`DIALECT_STYLES` 里每一条都得走裸方言名那条分支。"""
