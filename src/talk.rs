@@ -2711,6 +2711,12 @@ pub fn talk_lang_for_style(key: &str) -> Option<TalkLang> {
 
 /// 边车在方言档下**只用方言名当 instruct、不拼语气**（`services/tts/backends.py`
 /// 的 `DIALECT_STYLES`）。菜单据此把语气项灰掉并注明。`taiwan` 不在其中。
+/// 方言档固定用的音色名（`assets/talk-voices/清亮女声.wav`）。
+///
+/// 真正换音色的是 TTS 边车（`services/tts/backends.py` 的 `DIALECT_VOICE`，两边要一致）；
+/// 这里只给菜单用：音色库里有它、又选着方言时，「音色」标题注明方言固定用它。
+pub const DIALECT_VOICE: &str = "清亮女声";
+
 pub fn tone_ignored_for_style(key: &str) -> bool {
     matches!(key, "yue" | "henan" | "sichuan" | "shandong" | "dongbei" | "tianjin" | "minnan")
 }
@@ -4579,6 +4585,18 @@ mod tests {
             vec!["yue", "henan", "sichuan", "shandong", "dongbei", "tianjin", "minnan"],
             "改这里就必须同时改 backends.py 的 DIALECT_STYLES"
         );
+    }
+
+    /// 菜单注明用的音色名必须与边车真正换上的那条一致，且随仓库带着那段参考音频。
+    #[test]
+    fn dialect_voice_matches_the_sidecar_and_ships_in_the_repo() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let py = std::fs::read_to_string(root.join("services/tts/backends.py")).unwrap();
+        assert!(
+            py.contains(&format!("DIALECT_VOICE = \"{DIALECT_VOICE}\"")),
+            "改这里就必须同时改 backends.py 的 DIALECT_VOICE"
+        );
+        assert!(root.join(format!("assets/talk-voices/{DIALECT_VOICE}.wav")).is_file());
     }
 
     #[test]

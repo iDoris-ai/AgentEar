@@ -42,6 +42,16 @@ if [ ! -d "$VOICES_DIR" ] || [ -z "$(ls -A "$VOICES_DIR" 2>/dev/null)" ]; then
     VOICES_DIR="$ROOT/assets/talk-voices"
   fi
 fi
+# 方言档固定用的音色（`services/tts/backends.py` 的 DIALECT_VOICE）。老音色库里没有它——
+# 只补这一条缺的，别的文件一概不动（setup-talk.sh 的「已存在就不覆盖」照旧）。
+# 补进去之后「音色」菜单也能选到它：普通话选它，就和方言是同一个人。
+DIALECT_VOICE_NAME="清亮女声"
+if [ -d "${VOICES_DIR}" ] && [ "${VOICES_DIR}" != "${ROOT}/assets/talk-voices" ] \
+  && [ ! -e "${VOICES_DIR}/${DIALECT_VOICE_NAME}.wav" ] \
+  && [ -f "${ROOT}/assets/talk-voices/${DIALECT_VOICE_NAME}.wav" ]; then
+  cp "${ROOT}/assets/talk-voices/${DIALECT_VOICE_NAME}.wav" "${ROOT}/assets/talk-voices/${DIALECT_VOICE_NAME}.json" "${VOICES_DIR}/" \
+    && echo "音色库补上方言音色：${VOICES_DIR}/${DIALECT_VOICE_NAME}.wav"
+fi
 # 钉哪一条。默认 `female_zh_02`（实测挑的那条：F0 174.5 Hz、半音起伏 4.22）。
 # 只有它真在库里时才钉——否则一钉就是 400，用户听到的是「没声音」。
 VOICE="${AGENTEAR_TTS_VOICE:-female_zh_02}"

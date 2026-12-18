@@ -167,6 +167,7 @@ pub enum Key {
     RateSection,
     /// 说话 → 语气：当前选了方言时附在标题后（方言档边车不拼语气）。
     ToneIgnoredByDialect,
+    VoiceFixedByDialect,
     /// 说话菜单顶部的提示行：播报引擎是 MeloTTS 时哪些项不生效。
     MeloSpeechNote,
 }
@@ -429,6 +430,12 @@ pub fn t(lang: Lang, key: Key) -> &'static str {
             " (no effect with a dialect)",
             "（选了方言时不生效）",
             " (ไม่มีผลเมื่อเลือกสำเนียงท้องถิ่น)",
+        ),
+        K::VoiceFixedByDialect => pick(
+            lang,
+            " (dialects always use 清亮女声)",
+            "（方言固定用清亮女声）",
+            " (สำเนียงท้องถิ่นใช้เสียง 清亮女声 เสมอ)",
         ),
         K::MeloSpeechNote => pick(
             lang,
@@ -746,7 +753,7 @@ fn update_fail_reason(lang: Lang, f: crate::update::FailReason) -> &'static str 
 mod tests {
     use super::*;
 
-    const ALL_KEYS: [Key; 60] = [
+    const ALL_KEYS: [Key; 61] = [
         Key::TranslateSection,
         Key::TranslateOff,
         Key::TranslateEn,
@@ -806,6 +813,7 @@ mod tests {
         Key::BriefingVoiceVoxCpm2,
         Key::RateSection,
         Key::ToneIgnoredByDialect,
+        Key::VoiceFixedByDialect,
         Key::MeloSpeechNote,
     ];
 
