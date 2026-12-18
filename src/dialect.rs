@@ -9,10 +9,12 @@
 //!
 //! ## 用哪个模型
 //!
-//! **理解层的 Ornith 9B**（`llm_url`，默认 8793，模型名 `ornith`），不是对话用的
-//! MiniCPM5-2B（8794）：2026-12-18 实测 2B 对东北 / 粤语 / 四川 / 闽南 / 台湾腔
-//! 都几乎原样退回普通话（各 3 次）；9B 对东北 / 粤语改写得像样。
-//! **不拉起边车**：没在跑就按普通话念，日志提示（限频，[`DOWN_WARN_EVERY`]）。
+//! **Ornith 9B，跑在方言专用的边车上**（`crate::dialect_llm`，默认 8798，`dialect_llm_url`
+//! 可改；请求里的模型名是模型目录路径），不是对话用的 MiniCPM5-2B（8794），也不是理解层
+//! 的 8793（那个一开，输入法每轮多约 4.6 s）。2026-12-18 实测 2B 对东北 / 粤语 / 四川 /
+//! 闽南 / 台湾腔都几乎原样退回普通话（各 3 次）；9B 对东北 / 粤语改写得像样。
+//! 选了方言时边车由 `dialect_llm` 按需拉起（缺模型先下载）；没就绪时按普通话念，
+//! 日志提示（限频，[`DOWN_WARN_EVERY`]）。
 //!
 //! ## 铁律：失败一律用原文
 //!
@@ -40,7 +42,7 @@ pub const MAX_INPUT_CHARS: usize = 600;
 /// 改写的输出 token 上限。
 const MAX_TOKENS: u32 = 1536;
 
-/// 理解层边车没在跑时，提示日志最多隔这么久打一次（不按句刷屏）。
+/// 方言边车没就绪时，提示日志最多隔这么久打一次（不按句刷屏）。
 pub const DOWN_WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// 改写后最多是原文的几倍长（按字符）。再长多半是模型在解释、加戏。
@@ -69,7 +71,7 @@ pub enum Fallback {
     TooLong(usize),
     /// 请求失败（超时 / HTTP 错误 / 响应不合法）。
     Request(String),
-    /// 理解层边车没在跑（已限频提示过，不再按句报）。
+    /// 方言边车没就绪（已限频提示过，不再按句报）。
     Down,
     EmptyReply,
     /// 改写比原文长了 [`MAX_GROWTH`] 倍以上。
@@ -84,7 +86,7 @@ impl std::fmt::Display for Fallback {
             Fallback::EmptyInput => write!(f, "原文为空"),
             Fallback::TooLong(n) => write!(f, "原文 {n} 字，超过改写上限 {MAX_INPUT_CHARS} 字"),
             Fallback::Request(e) => write!(f, "改写请求失败：{e}"),
-            Fallback::Down => write!(f, "理解层模型（Ornith）边车没在跑"),
+            Fallback::Down => write!(f, "方言改写模型（Ornith 9B）还没就绪"),
             Fallback::EmptyReply => write!(f, "模型返回了空"),
             Fallback::Grew { original, rewritten } => {
                 write!(f, "改写 {rewritten} 字，超过原文 {original} 字的 {MAX_GROWTH} 倍")
@@ -286,40 +288,34 @@ pub fn rewrite_with(engine: &dyn LlmEngine, text: &str, target: &str) -> Result<
 /// 按配置组装改写引擎：配置里的 `tts_style` 需要改写、且 LLM 不是 mock 时才有。
 /// 固定走本机 OpenAI 兼容端点（与翻译相同理由：不跟随附着宿主的对话路由）。
 ///
-/// 端点是**理解层**（`llm_url`，默认 8793，模型 `ornith`），与纠错 / 标签同一个。
-/// **不拉起**。这里只按配置组装（不碰网络——它在主线程上的 `Engines::from_config` 里被调）；
-/// 探测放在真正改写时（[`Gated`]，跑在工作线程 / 宿主播放线程上）。
+/// 端点是**方言专用边车**（`dialect_llm::url`，默认 8798），模型名 = 模型目录路径
+/// （`mlx_lm.server` 拿路径当模型 id）。这里只按配置组装（不碰网络——它在主线程上的
+/// `Engines::from_config` 里被调）；探测放在真正改写时（[`Gated`]，跑在工作线程 / 宿主播放线程上）。
 pub fn engine_for(cfg: &Config) -> Option<(Arc<dyn LlmEngine>, &'static str)> {
     let target = rewrite_target(cfg)?;
-    let url = cfg
-        .llm_url
-        .clone()
-        .unwrap_or_else(|| crate::correct::DEFAULT_URL.to_string());
-    Some((
-        Arc::new(Gated(
-            OpenAiCompat::new(url, Arc::new(crate::sidecar::Curl), REWRITE_TIMEOUT_SECS)
-                .with_model(Some("ornith".to_string()))
-                .with_max_tokens(MAX_TOKENS),
-        )),
-        target,
-    ))
+    Some((Arc::new(Gated { url: crate::dialect_llm::endpoint(cfg).base }), target))
 }
 
-/// 理解层边车没在跑。
+/// 方言边车没就绪。
 #[derive(Debug)]
 pub struct SidecarDown;
 
 impl std::fmt::Display for SidecarDown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "理解层模型（Ornith）边车没在跑")
+        write!(f, "方言改写模型（Ornith 9B）还没就绪")
     }
 }
 
 impl std::error::Error for SidecarDown {}
 
-/// 改写前先探测理解层（`correct::service_reachable`：1 s、缓存 3 s）；不通就限频提示并
-/// 返回 [`SidecarDown`]，不去等 15 s 超时。
-struct Gated(OpenAiCompat);
+/// 改写前先看方言边车是否就绪（`dialect_llm::ready_for_rewrite`：最近一次对齐确认过真能补全，
+/// 且 `/health` 还应答，缓存 3 s）；没就绪就限频提示、全局仍选着方言时请后台对齐（空闲回收之后的
+/// 「下次要用」），并返回 [`SidecarDown`]，不去等 15 s 超时。宿主单条指定方言而全局是普通话时不拉起。
+///
+/// 模型名在请求时才取（`dialect_llm::active_model_id`）：对齐可能改选了 `~/.agentear` 下那份模型。
+struct Gated {
+    url: String,
+}
 
 impl LlmEngine for Gated {
     fn name(&self) -> &'static str {
@@ -327,20 +323,28 @@ impl LlmEngine for Gated {
     }
 
     fn reply(&self, system: &str, user: &str, lang: TalkLang) -> anyhow::Result<String> {
-        if !crate::correct::service_reachable() {
-            warn_down();
+        // 占住「正在用」：空闲回收不会在这次请求中途收掉边车。
+        let _in_use = crate::dialect_llm::InUse::enter();
+        if !crate::dialect_llm::ready_for_rewrite(&self.url) {
+            warn_down(&self.url);
+            crate::dialect_llm::on_rewrite_unavailable();
             return Err(SidecarDown.into());
         }
-        self.0.reply(system, user, lang)
+        OpenAiCompat::new(self.url.clone(), Arc::new(crate::sidecar::Curl), REWRITE_TIMEOUT_SECS)
+            .with_model(crate::dialect_llm::active_model_id())
+            .with_max_tokens(MAX_TOKENS)
+            .reply(system, user, lang)
     }
 }
 
-fn warn_down() {
+fn warn_down(url: &str) {
     static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if last.is_none_or(|t| t.elapsed() >= DOWN_WARN_EVERY) {
         *last = Some(std::time::Instant::now());
-        log::warn!("方言改写需要理解层模型（Ornith）边车在跑（llm_url，默认 8793），这次按普通话念");
+        log::warn!(
+            "方言改写模型（Ornith 9B，{url}）还没就绪（下载 / 启动中，或不可用，见菜单「说话 → 方言」下的状态），这次按普通话念"
+        );
     }
 }
 

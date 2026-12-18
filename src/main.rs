@@ -19,6 +19,7 @@ mod correct;
 mod cue;
 mod deliver;
 mod dialect;
+mod dialect_llm;
 mod host;
 mod hotkey;
 mod i18n;
@@ -1607,6 +1608,9 @@ fn main() -> Result<()> {
         log::info!("输入法输出：翻译成 {}（input_translate = {}）", t.as_str(), cfg.input_translate.as_str());
         talk::ensure_llm_async(&cfg);
     }
+    // 方言改写用的 Ornith 9B：选着方言就后台拉起（或校验 / 下载）；没选也跑一次，
+    // 把上次强退留下的孤儿进程（pid 文件 + 命令行核对）收掉。
+    dialect_llm::reconcile_async();
 
     println!("\n╭─────────────────────────────────────────────╮");
     println!("│  AgentEar M1 已就绪                          │");
@@ -3755,6 +3759,7 @@ fn execute_command(
             Ok(commands::BuiltinAction::Style) => {
                 let v = value.clone().unwrap_or_default();
                 config::update(|c| c.tts_style = v.clone());
+                crate::dialect_llm::reconcile_async();
                 Ok(format!("语系已切到 {v}"))
             }
             Ok(commands::BuiltinAction::Tone) => {

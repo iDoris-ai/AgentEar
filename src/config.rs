@@ -325,6 +325,12 @@ pub struct Config {
     /// 而换端口不该要求用户重新编译。
     #[serde(deserialize_with = "lenient")]
     pub llm_url: Option<String>,
+    /// 方言改写专用的 Ornith 9B 边车地址。留空 = `dialect_llm::DEFAULT_URL`（127.0.0.1:8798）。
+    ///
+    /// **不是** `llm_url`（8793）：那个是输入法的纠错 / 标签层，开着它每轮输入多 ~4.6 s。
+    /// 选了中文方言 / 台湾腔时按需拉起、切回非方言时收掉（见 `crate::dialect_llm`）。
+    #[serde(deserialize_with = "lenient")]
+    pub dialect_llm_url: Option<String>,
     /// 连不上边车时，要不要**尝试**按 `llm_start_command` 把它拉起来。
     ///
     /// 默认 `true`，但这只是兜底——**正常路径永远是「按 `llm_url` 去连」**。
@@ -799,6 +805,7 @@ impl Default for Config {
             qwen3_idle_secs: default_qwen3_idle_secs(),
             correct_terms: false,
             llm_url: None,
+            dialect_llm_url: None,
             llm_autostart: default_autostart(),
             llm_start_command: default_start_command(),
             kb_enabled: default_kb_enabled(),

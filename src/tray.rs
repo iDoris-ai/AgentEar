@@ -713,9 +713,10 @@ fn populate(menu: &NSMenu, mtm: MainThreadMarker, target: &MenuTarget) {
                 .collect(),
         );
         speech_sections.push(sub);
-        // 选了中文方言 / 台湾腔：正文改写靠理解层 Ornith（不自动拉起），写在「方言」下面。
-        if section == Key::DialectSection && crate::dialect::target_for_style(&cfg.tts_style).is_some() {
-            speech_sections.push(item(mtm, target, i18n::t(lang, Key::DialectNeedsOrnith), -1, false));
+        // 选了中文方言 / 台湾腔：正文改写靠按需拉起的 Ornith 9B，状态（下载 / 启动 / 就绪 / 失败）写在「方言」下面。
+        if section == Key::DialectSection && crate::dialect_llm::wants_sidecar(&cfg.tts_style) {
+            let line = crate::dialect_llm::status_text(lang, &crate::dialect_llm::status());
+            speech_sections.push(item(mtm, target, &line, -1, false));
         }
     }
     // 方言档边车只用方言名当 instruct、不拼语气：语气项灰掉并在标题里注明，不再静默无效。
@@ -1458,6 +1459,8 @@ fn handle(tag: isize, mtm: MainThreadMarker) {
                 }
             });
             log::info!("语系：{}（{}）", opt.1, opt.0);
+            // 选了方言 → 后台拉起 / 下载 Ornith 9B；切回非方言 → 收掉（见 `crate::dialect_llm`）。
+            crate::dialect_llm::reconcile_async();
             return;
         }
     }
