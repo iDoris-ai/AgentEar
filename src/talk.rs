@@ -1722,9 +1722,13 @@ static SPAWNED: std::sync::Mutex<Vec<(&'static str, std::process::Child)>> =
 /// （僵尸进程占着它），所以「登记 → 回收时摘除」这个顺序保证了信号不会打到别人。
 /// 接回来的进程**不放进来**，理由见 [`ADOPTED`]。
 ///
-/// 4 个槽：同时活着的最多 2 个（LLM + TTS），多 2 个给「换端口重试」的过渡。
-/// **不引 Vec 是因为 handler 里不能分配**。
-static SPAWNED_PIDS: [std::sync::atomic::AtomicI32; 4] = [
+/// 8 个槽：同时活着的最多 3 个（LLM + TTS + 方言改写的 9B，见 `crate::dialect_llm`），
+/// 多的给「换端口重试」的过渡。**不引 Vec 是因为 handler 里不能分配**。
+static SPAWNED_PIDS: [std::sync::atomic::AtomicI32; 8] = [
+    std::sync::atomic::AtomicI32::new(0),
+    std::sync::atomic::AtomicI32::new(0),
+    std::sync::atomic::AtomicI32::new(0),
+    std::sync::atomic::AtomicI32::new(0),
     std::sync::atomic::AtomicI32::new(0),
     std::sync::atomic::AtomicI32::new(0),
     std::sync::atomic::AtomicI32::new(0),
@@ -1794,7 +1798,7 @@ fn take_child(pid: i32) -> Option<std::process::Child> {
 }
 
 /// 杀掉并回收我们的一个子进程。它不在登记表里就返回 `false`（什么都不做）。
-fn kill_child(pid: i32) -> bool {
+pub(crate) fn kill_child(pid: i32) -> bool {
     match take_child(pid) {
         Some(mut child) => {
             let _ = child.kill();
@@ -1927,6 +1931,21 @@ fn child_exited(pid: i32) -> Option<std::process::ExitStatus> {
     };
     let _ = take_child(pid);
     Some(status)
+}
+
+/// 这个 pid 是不是我们登记过、且还活着的子进程。已经退出的当场摘除并回收。
+pub(crate) fn tracked_alive(pid: i32) -> bool {
+    let exited = {
+        let mut guard = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_, child)) = guard.iter_mut().find(|(_, c)| c.id() as i32 == pid) else {
+            return false;
+        };
+        !matches!(child.try_wait(), Ok(None))
+    };
+    if exited {
+        let _ = take_child(pid);
+    }
+    !exited
 }
 
 /// 扫一遍登记表：已经退出的子进程全部摘除（槽位跟着清）。
@@ -2534,7 +2553,7 @@ pub fn notice_if_sidecars_down(cfg: &crate::config::Config, lang: TalkLang) {
     }
 }
 
-fn spawn_sidecar(name: &'static str, command: &[String]) -> Result<i32> {
+pub(crate) fn spawn_sidecar(name: &'static str, command: &[String]) -> Result<i32> {
     let (prog, args) = command
         .split_first()
         .ok_or_else(|| anyhow::anyhow!("拉起命令为空"))?;
@@ -2596,6 +2615,8 @@ fn startup_hint(name: &str) -> &'static str {
 /// 为什么不留在后台：它们常驻 2.5 GB + 1.6 GB。AgentEar 退出了还占着 4 GB，
 /// 用户只能去活动监视器里找——这是不能留的。
 pub fn shutdown_spawned() {
+    // 方言改写的 9B：接回来的那个（不在 SPAWNED 里）也收、pid 文件删掉、下载停掉。
+    crate::dialect_llm::on_shutdown();
     // 播报引擎 MeloTTS 正在合成的子进程也收掉（菜单退出 / 重启都走这里）。
     crate::melo::kill_synth_from_signal();
     let kids: Vec<(&'static str, std::process::Child)> = {
