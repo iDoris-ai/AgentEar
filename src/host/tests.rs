@@ -1849,3 +1849,139 @@ fn host_playback_counts_as_speaking_for_the_whole_play() {
     let seen = rx.recv_timeout(Duration::from_secs(5)).expect("播放器被调用");
     assert!(seen, "播报期间（合成 + 播放）算在说话");
 }
+
+// ---------------------------------------------------------------- 模块加载标准（COMPONENT-SPEC-v1 乙.4，J-8）
+
+#[test]
+fn speech_out_envelope_is_accepted_like_the_old_one() {
+    let body = |schema: &str| json!({"schema": schema, "command_id": "c1", "type": "speak",
+        "payload": {"text": "你好", "lang": "zh-CN", "rate": 1.1}});
+    let new = parse_command(&body("speech-out.command/1")).unwrap();
+    let old = parse_command(&body("agentear.command/1")).unwrap();
+    assert_eq!(new, old, "只换 schema 的值，解析结果完全相同");
+    assert!(parse_command(&body("speech-out.command/2")).is_err());
+    assert!(parse_command(&body("other.command/1")).is_err());
+    // 校验没有因为换名放宽：表外字段照样拒
+    let mut extra = body("speech-out.command/1");
+    extra["payload"]["volume"] = json!(1);
+    assert!(parse_command(&extra).is_err());
+    let stop = json!({"schema": "speech-out.command/1", "command_id": "c2", "type": "stop_playback", "payload": {}});
+    assert!(matches!(parse_command(&stop), Ok(HostCommand::Stop { .. })));
+}
+
+fn full_timings() -> crate::timings::Timings {
+    crate::timings::Timings {
+        record_ms: Some(1500),
+        asr_ms: Some(300),
+        llm_first_ms: Some(400),
+        llm_ms: Some(900),
+        tts_first_ms: Some(700),
+        to_first_audio_ms: Some(1400),
+        play_ms: Some(3000),
+        total_ms: Some(4500),
+        llm_via: Some("agent24".into()),
+        model: Some("Qwen3-8B-4bit".into()),
+        tier: Some("local".into()),
+        asr_backend: Some("builtin".into()),
+        prompt_tokens: Some(12),
+        completion_tokens: Some(34),
+        interrupted: true,
+    }
+}
+
+#[test]
+fn module_timing_payload_follows_the_contract() {
+    let p = module_timing_payload(true, Some("ses_1"), Some(3), &full_timings()).unwrap();
+    assert_eq!(p["schema"], "module.timing/1");
+    assert_eq!(p["ok"], true);
+    assert_eq!(p["session_id"], "ses_1");
+    assert_eq!(p["seq"], 3);
+    assert_eq!(p["model"], "Qwen3-8B-4bit");
+    assert_eq!(p["served_by"], "agent24");
+    assert_eq!(p["tier"], "local");
+    assert_eq!(p["prompt_tokens"], 12);
+    assert_eq!(p["completion_tokens"], 34);
+    let steps = p["steps"].as_object().unwrap();
+    let mut names: Vec<_> = steps.keys().cloned().collect();
+    names.sort();
+    assert_eq!(names, ["asr", "llm", "llm_first", "play", "record", "to_first_audio", "total", "tts_first"]);
+    assert_eq!(steps["to_first_audio"], 1400);
+    for (k, v) in steps {
+        let b = k.as_bytes();
+        assert!(!b.is_empty() && b.len() <= 32 && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit()));
+        assert!(b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b"_.-".contains(c)), "{k}");
+        assert!(v.as_u64().unwrap() <= 86_400_000);
+    }
+    // 只有契约里的键：没有正文、没有 asr_backend / interrupted 这类表外字段
+    let mut keys: Vec<_> = p.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(keys, ["completion_tokens", "model", "ok", "prompt_tokens", "schema", "seq", "served_by", "session_id", "steps", "tier"]);
+    // 失败轮 ok=false；可选字段缺就省略；tier 只认 local / remote
+    let t = crate::timings::Timings { asr_ms: Some(10), tier: Some("weird".into()), ..Default::default() };
+    let p = module_timing_payload(false, None, None, &t).unwrap();
+    assert_eq!(p["ok"], false);
+    assert_eq!(p["steps"], json!({"asr": 10}));
+    for k in ["session_id", "seq", "model", "served_by", "tier", "prompt_tokens", "completion_tokens"] {
+        assert!(p.get(k).is_none(), "{k} 应省略");
+    }
+    // 一项都没测到：不发（契约 1–16 项）；超过 24 小时的单项丢掉
+    assert!(module_timing_payload(true, None, None, &Default::default()).is_none());
+    let t = crate::timings::Timings { total_ms: Some(86_400_001), ..Default::default() };
+    assert!(module_timing_payload(true, None, None, &t).is_none());
+    // emit 的 kind 按 schema 走
+    let wire = emit_params(&module_timing_payload(true, None, None, &full_timings()).unwrap());
+    assert_eq!(wire["kind"], "module.timing");
+    assert_eq!(wire["payload"]["schema"], "module.timing/1");
+}
+
+#[test]
+fn turn_end_emits_old_turn_event_and_module_timing() {
+    let _g = global_lock();
+    let fake = Arc::new(FakeHost::new());
+    attach(fake.clone());
+    emit_turn_end("idle", Some(2), Some(&full_timings()));
+    emit_turn_end("failed", Some(3), Some(&full_timings()));
+    emit_turn_end("idle", Some(4), None);
+    assert!(flush(Duration::from_secs(3)));
+    let wire = fake.emit_wire.lock().unwrap().clone();
+    let kinds: Vec<_> = wire.iter().map(|w| w["kind"].as_str().unwrap().to_string()).collect();
+    assert_eq!(kinds, ["agentear.event", "module.timing", "agentear.event", "module.timing", "agentear.event"],
+        "旧 turn 事件照发，每轮后面跟一条 module.timing；没有耗时就不发");
+    assert_eq!(wire[1]["payload"]["ok"], true);
+    assert_eq!(wire[1]["payload"]["seq"], 2);
+    assert_eq!(wire[3]["payload"]["ok"], false);
+    assert_eq!(wire[1]["payload"]["session_id"], wire[0]["payload"]["session_id"], "同一附着会话");
+    assert_eq!(wire[0]["payload"]["payload"]["timings"]["model"], "Qwen3-8B-4bit", "旧事件形状不变");
+    detach(&crate::config::Config::default());
+    // 没附着：什么都不做
+    let before = fake.emit_wire.lock().unwrap().len();
+    emit_turn_end("idle", Some(5), Some(&full_timings()));
+    assert!(flush(Duration::from_secs(3)));
+    assert_eq!(fake.emit_wire.lock().unwrap().len(), before);
+}
+
+#[test]
+fn manifest_declares_only_speech_out() {
+    let text = include_str!("../../assets/agent24/domain-os.yml");
+    let provides: Vec<_> = text.lines().filter(|l| l.starts_with("provides:")).collect();
+    assert_eq!(provides, ["provides: [{id: speech-out}]"], "只能声明 speech-out，多声明内核拒绝登记");
+    assert!(text.lines().any(|l| l == "host_commands: [speak, stop_playback]"));
+}
+
+#[test]
+fn module_timing_is_delivered_once_even_on_retryable_failure() {
+    // 契约没给 module.timing 去重键：宿主可能已收下、只是应答丢了，重发会让一轮记两遍。
+    let fake = FakeHost::new();
+    fake.emit_failures.store(1, Ordering::SeqCst);
+    let ev = module_timing_payload(true, None, Some(1), &full_timings()).unwrap();
+    deliver(&fake, &ev);
+    assert_eq!(fake.emit_wire.lock().unwrap().len(), 1, "只投一次，不重试");
+    // 被限流 = 宿主明确没收：重试，最终送到
+    assert!(should_retry_emit(MODULE_TIMING_SCHEMA, &HostError::new("rate_limited", "x", true)));
+    assert!(!should_retry_emit(MODULE_TIMING_SCHEMA, &HostError::new("timeout", "x", true)));
+    // 旧事件照旧重试（宿主按 session_id+seq 去重）
+    let fake = FakeHost::new();
+    fake.emit_failures.store(1, Ordering::SeqCst);
+    deliver(&fake, &Emitter::new().next("turn", turn_payload("idle", None)));
+    assert_eq!(fake.emit_wire.lock().unwrap().len(), 2);
+}

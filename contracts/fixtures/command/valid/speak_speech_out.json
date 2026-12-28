@@ -1,0 +1,9 @@
+{
+  "schema": "speech-out.command/1",
+  "command_id": "cmd_so1",
+  "type": "speak",
+  "payload": {
+    "text": "已经帮你记下了。",
+    "lang": "zh-CN"
+  }
+}

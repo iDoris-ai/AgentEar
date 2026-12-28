@@ -428,13 +428,71 @@ pub trait HostLink: Send + Sync {
     ) -> std::result::Result<ModelReply, HostError>;
 }
 
-/// `_a24/events/emit` 的 params：`kind` 固定 `agentear.event`，`payload` = 完整 envelope
-/// （A3 设计 §7：内核不理解、不校验这份 schema，原样广播）。
+/// `_a24/events/emit` 的 params：`payload` = 完整 envelope。`kind` 按载荷的 schema 定：
+/// `module.timing/1` → `module.timing`（内核定义的通用耗时事件，COMPONENT-SPEC-v1 乙.4），
+/// 其余一律 `agentear.event`（A3 设计 §7：内核不理解、不校验这份 schema，原样广播）。
 pub fn emit_params(event: &Value) -> Value {
-    json!({"kind": EVENT_KIND, "payload": event})
+    let kind = if event["schema"] == MODULE_TIMING_SCHEMA { MODULE_TIMING_KIND } else { EVENT_KIND };
+    json!({"kind": kind, "payload": event})
 }
 
 pub const EVENT_KIND: &str = "agentear.event";
+pub const MODULE_TIMING_KIND: &str = "module.timing";
+pub const MODULE_TIMING_SCHEMA: &str = "module.timing/1";
+
+/// 一轮收尾的 `module.timing/1` 载荷（COMPONENT-SPEC-v1 乙.4，J-8）。纯函数。
+///
+/// `steps` = `Timings` 里各 `*_ms` 去掉后缀（record / asr / llm_first / llm / tts_first /
+/// to_first_audio / play / total），只放测到的；一项都没有就返回 `None`（契约要求 1–16 项，
+/// 空的整条不入表，不如不发）。`served_by` = `llm_via`；`tier` 只认 local / remote。
+/// **不带任何正文**：只有数字、枚举、模型名与会话代号。
+pub fn module_timing_payload(
+    ok: bool,
+    session_id: Option<&str>,
+    turn: Option<u64>,
+    t: &crate::timings::Timings,
+) -> Option<Value> {
+    let steps: serde_json::Map<String, Value> = [
+        ("record", t.record_ms),
+        ("asr", t.asr_ms),
+        ("llm_first", t.llm_first_ms),
+        ("llm", t.llm_ms),
+        ("tts_first", t.tts_first_ms),
+        ("to_first_audio", t.to_first_audio_ms),
+        ("play", t.play_ms),
+        ("total", t.total_ms),
+    ]
+    .into_iter()
+    .filter_map(|(k, v)| v.filter(|ms| *ms <= 86_400_000).map(|ms| (k.to_string(), json!(ms))))
+    .collect();
+    if steps.is_empty() {
+        return None;
+    }
+    let mut p = json!({"schema": MODULE_TIMING_SCHEMA, "ok": ok, "steps": steps});
+    let short = |s: &str| !s.is_empty() && s.len() <= 256;
+    if let Some(s) = session_id.filter(|s| short(s)) {
+        p["session_id"] = json!(s);
+    }
+    if let Some(n) = turn {
+        p["seq"] = json!(n);
+    }
+    if let Some(m) = t.model.as_deref().filter(|s| short(s)) {
+        p["model"] = json!(m);
+    }
+    if let Some(v) = t.llm_via.as_deref().filter(|s| short(s)) {
+        p["served_by"] = json!(v);
+    }
+    if let Some(tier) = t.tier.as_deref().filter(|s| matches!(*s, "local" | "remote")) {
+        p["tier"] = json!(tier);
+    }
+    if let Some(n) = t.prompt_tokens {
+        p["prompt_tokens"] = json!(n);
+    }
+    if let Some(n) = t.completion_tokens {
+        p["completion_tokens"] = json!(n);
+    }
+    Some(p)
+}
 
 /// `$/cancelRequest` 通知的 params（只能取消自己发出的请求）。
 pub fn cancel_params(rpc_id: &str) -> Value {
@@ -1247,7 +1305,8 @@ impl Default for Emitter {
 /// `transcript` / `proposal` / `confirm_reply` 退避重试（复用 event_id 与 seq）；
 /// `turn` / `speech` / `error` 等状态事件**丢弃并计数**——宿主容忍 seq 缺口。
 pub fn retry_when_rate_limited(ty: &str) -> bool {
-    matches!(ty, "transcript" | "proposal" | "confirm_reply")
+    // module.timing 被限流 = 内核明确没收，重发不会重复记；它紧跟 turn 连发，最容易碰上令牌桶见底。
+    matches!(ty, "transcript" | "proposal" | "confirm_reply" | MODULE_TIMING_SCHEMA)
 }
 
 /// 被限流丢掉的状态事件数。
@@ -1257,6 +1316,11 @@ pub static DROPPED_RATE_LIMITED: AtomicU64 = AtomicU64::new(0);
 pub fn should_retry_emit(ty: &str, e: &HostError) -> bool {
     if e.kind == "rate_limited" {
         return retry_when_rate_limited(ty);
+    }
+    // module.timing 没有去重键（契约没定）：别的失败可能是宿主已收下、只是应答丢了，
+    // 重发会让一轮记两遍——宁可少一行，不要多一行。
+    if ty == MODULE_TIMING_SCHEMA {
+        return false;
     }
     e.retryable
 }
@@ -1269,7 +1333,8 @@ fn deliver(link: &dyn HostLink, ev: &Value) {
 /// 同 [`deliver`]，但每次尝试前看一眼 `cancelled`：作废了就不再发、不再重试。
 /// （已经写上线的那一次无法收回——A3 下断开会关连接，那一次随之失败。）
 fn deliver_until(link: &dyn HostLink, ev: &Value, cancelled: &AtomicBool) {
-    let ty = ev["type"].as_str().unwrap_or_default();
+    // module.timing 没有 `type`，拿 schema 当名字（只用于日志与限流规则：它不在重试名单里）。
+    let ty = ev["type"].as_str().or_else(|| ev["schema"].as_str()).unwrap_or_default();
     for attempt in 1..=EMIT_ATTEMPTS {
         if cancelled.load(Ordering::SeqCst) {
             log::debug!("附着已作废，{ty} 不再投递 / 重试");
@@ -1289,7 +1354,7 @@ fn deliver_until(link: &dyn HostLink, ev: &Value, cancelled: &AtomicBool) {
                 return;
             }
             Err(e) => {
-                log::warn!("事件投递失败，放弃（{}）：{e}", ev["type"]);
+                log::warn!("事件投递失败，放弃（{ty}）：{e}");
                 return;
             }
         }
@@ -1563,6 +1628,29 @@ fn emit_locked(slot: &Option<Outbox>, ty: &str, payload: Value) -> Option<String
     Some(id)
 }
 
+/// 一轮收尾：发旧的 `turn` 事件（桌面语音页还在读它），再发一条 `module.timing`
+/// （内核下一片起只认这条）。`phase` 是 `idle`（ok）或 `failed`。没附着时什么都不做。
+///
+/// 两条在**同一把 `EMITTER` 锁**里入队：中间若换了附着，旧轮次的耗时不会带着新会话的
+/// session_id 发到新宿主。
+pub fn emit_turn_end(phase: &str, turn: Option<u64>, timings: Option<&crate::timings::Timings>) {
+    if !attached() {
+        return;
+    }
+    let slot = EMITTER.lock().unwrap_or_else(|p| p.into_inner());
+    emit_locked(&slot, "turn", turn_payload_with_timings(phase, turn, timings));
+    let Some(t) = timings else { return };
+    let Some(outbox) = slot.as_ref() else { return };
+    let Some(ev) = module_timing_payload(phase == "idle", Some(outbox.emitter.session_id()), turn, t) else {
+        return;
+    };
+    IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+    if outbox.tx.send(ev).is_err() {
+        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+        log::warn!("事件投递线程已经退出，module.timing 没发出去");
+    }
+}
+
 /// 记一条等宿主答复的 proposal（只留一条，新的顶掉旧的——与独立版同一个理由：
 /// 挂两条时用户说「确认」我们不知道他确认的是哪条）。
 /// 同时起一个到点即发的定时（FU-28）：过了 `ttl` 还没人答复，就向宿主发 reject，
@@ -1703,7 +1791,10 @@ pub fn tilde_path(path: &str) -> String {
 
 // ---------------------------------------------------------------- 命令
 
-/// `agentear.command/1` 的两种命令。
+/// 认的命令信封版本：新的按能力命名，旧的按模块名（过渡期两个都收）。
+pub const COMMAND_SCHEMAS: [&str; 2] = ["speech-out.command/1", "agentear.command/1"];
+
+/// `agentear.command/1`（= `speech-out.command/1`）的两种命令。
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostCommand {
     Speak(SpeakCmd),
@@ -1738,7 +1829,9 @@ impl HostCommand {
 
 /// 解析一条命令。校验与 contracts/schema/agentear.command.v1 一致（必填、长度、枚举）。
 pub fn parse_command(v: &Value) -> std::result::Result<HostCommand, String> {
-    if v["schema"] != "agentear.command/1" {
+    // `speech-out.command/1` 是按能力命名的同一份信封（Agent24 COMPONENT-SPEC-v1 乙.4，J-8），
+    // 只换 schema 的值，其余字段与校验完全相同。旧名过渡期照收，下一个版本再删。
+    if !COMMAND_SCHEMAS.iter().any(|s| v["schema"] == *s) {
         return Err(format!("不认识的命令版本：{}", v["schema"]));
     }
     let id_ok = |s: &str| !s.is_empty() && s.len() <= 128;
