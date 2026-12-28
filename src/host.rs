@@ -1333,7 +1333,7 @@ fn deliver(link: &dyn HostLink, ev: &Value) {
 /// 同 [`deliver`]，但每次尝试前看一眼 `cancelled`：作废了就不再发、不再重试。
 /// （已经写上线的那一次无法收回——A3 下断开会关连接，那一次随之失败。）
 fn deliver_until(link: &dyn HostLink, ev: &Value, cancelled: &AtomicBool) {
-    // module.timing 没有 `type`，拿 schema 当名字（只用于日志与限流规则：它不在重试名单里）。
+    // module.timing 没有 `type`，拿 schema 当名字（日志与重试规则都按它判，见 `should_retry_emit`）。
     let ty = ev["type"].as_str().or_else(|| ev["schema"].as_str()).unwrap_or_default();
     for attempt in 1..=EMIT_ATTEMPTS {
         if cancelled.load(Ordering::SeqCst) {
