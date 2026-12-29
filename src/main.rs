@@ -4125,7 +4125,7 @@ fn answer_out_loud_inner(cfg: &config::Config, heard: &str, lang: talk::TalkLang
             // 转写照样记一轮（没有回答），再把会话推到 Listening 给正在录的那一句。
             log::info!("{e}");
             let tm = timings::finish("interrupted");
-            host::emit("turn", host::turn_payload_with_timings("idle", turn_no, tm.as_ref()));
+            host::emit_turn_end("idle", turn_no, tm.as_ref());
             superseded_session_steps(heard);
             return;
         }
@@ -4135,7 +4135,7 @@ fn answer_out_loud_inner(cfg: &config::Config, heard: &str, lang: talk::TalkLang
             let err = turn_error(&e);
             host::emit("error", host::error_payload(&err, None));
             let tm = timings::finish("failed");
-            host::emit("turn", host::turn_payload_with_timings("failed", turn_no, tm.as_ref()));
+            host::emit_turn_end("failed", turn_no, tm.as_ref());
             // 原因是边车不可用时，用 `say` 念一句（带节流），别让用户以为「按了没反应」。
             // **宿主那边的错误（超时 / 无本地模型 / 隐私拒绝……）不念这一句**：
             // 那不是本机边车的问题，「语音服务没启动」会把用户引到错的地方；
@@ -4167,7 +4167,7 @@ fn answer_out_loud_inner(cfg: &config::Config, heard: &str, lang: talk::TalkLang
     println!("🔊 {reply}");
     talk::note_turn_ok();
     let tm = timings::finish("ok");
-    host::emit("turn", host::turn_payload_with_timings("idle", turn_no, tm.as_ref()));
+    host::emit_turn_end("idle", turn_no, tm.as_ref());
     // 全文补进这一轮（进 Speaking 相时还没有它）。
     if let Some(Err(e)) = with_session(|s| s.note_reply(reply.clone())) {
         log::warn!("补记回答失败: {e}");

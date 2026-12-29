@@ -11,7 +11,7 @@
         [--no-model] [--speak-after 1] [--reply 文字]
 
 - 生成随机 token 写进 --token-file（0600），校验握手里的 auth_token / manifest_digest；
-- `_a24/events/emit`：严格校验 params 只有 {kind, payload}、kind == agentear.event，逐条打印；
+- `_a24/events/emit`：严格校验 params 只有 {kind, payload}、kind 为 agentear.event 或 module.timing（后者只核对必填项），逐条打印；
 - `_a24/model/complete`：拒绝未知字段（含 request_id），回 tier=local 的固定回答；
 - `--speak-after N`：收到第 N 个 transcript 事件后，下发一条 `_a24/command/invoke` speak，
   并校验应答是对象 `{"accepted": true}`；
@@ -126,9 +126,19 @@ def main():
             print(f"  （模块通知 {m}：{params}）", flush=True)
             continue
         if m == "_a24/events/emit":
-            if set(params) != {"kind", "payload"} or params["kind"] != "agentear.event":
+            if set(params) != {"kind", "payload"} or params["kind"] not in ("agentear.event", "module.timing"):
                 fail(f"emit params 不对：{sorted(params)}")
             ev = params["payload"]
+            if params["kind"] == "module.timing":
+                # 通用耗时事件（COMPONENT-SPEC-v1 乙.4）：只核对必填项，不算进 agentear 事件。
+                steps = ev.get("steps")
+                if ev.get("schema") != "module.timing/1" or not isinstance(ev.get("ok"), bool) \
+                        or not isinstance(steps, dict) or not 1 <= len(steps) <= 16:
+                    fail(f"module.timing 载荷不对：{ev}")
+                stats["timings"] = stats.get("timings", 0) + 1
+                print(f"← 耗时 ok={ev.get('ok')} seq={ev.get('seq')} steps={steps}", flush=True)
+                send(conn, lock, {"jsonrpc": "2.0", "id": rid, "result": {}})
+                continue
             stats["events"] += 1
             print(f"← 事件 seq={ev.get('seq')} {ev.get('type')}: {json.dumps(ev.get('payload'), ensure_ascii=False)}", flush=True)
             send(conn, lock, {"jsonrpc": "2.0", "id": rid, "result": {}})
